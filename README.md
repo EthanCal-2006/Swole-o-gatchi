@@ -29,9 +29,13 @@ precision values).
 ## Project layout
 
 ```
-src/main.cpp                 ESP32 firmware: streams IMU data at 200 Hz over USB
-lib/RepScorer/               C++ grading rules (for on-device scoring later)
-test/test_rep_scorer/        C++ unit tests        ->  pio test -e native
+src/main.cpp                 ESP32 firmware: hardware only (sensor, buttons, LED, flash, serial)
+lib/SwoleApp/                the device's state machine: stages, buttons, calibration, LED
+lib/RepTracker/              on-device height tracking + rep detection
+lib/RepScorer/               C++ grading rules
+lib/AnomalyMonitor/          auto-stop on absurd movement (port of tools/swole/anomaly.py)
+lib/ImuCal/                  6-face accelerometer calibration
+test/                        C++ unit tests        ->  pio test -e native
 tools/logger.py              records the ESP32 stream to data/<label>_NN.csv
 tools/analyze.py             height track, rep detection, grades, plot
 tools/swole/                 analysis library (orientation, ZUPT, reps, scorer, synthetic data)
@@ -50,6 +54,52 @@ data/                        your recordings (+ plots)
 | SDA    | D21   |
 
 Leave AD0, XDA, XCL and INT unconnected.
+
+Buttons (4-prong push buttons: use two **diagonal** prongs; GND can be shared with the
+sensor):
+
+| Button      | ESP32         |
+|-------------|---------------|
+| main        | GPIO5 <-> GND  |
+| calibration | GPIO23 <-> GND |
+
+Don't hold the main button while powering up (GPIO5 is a boot strapping pin).
+
+## Using the device (no PC needed)
+
+```
+IDLE ──main──► TARE: hold still 3 s (restarts if you move)
+                ├─ main ─────► cancel → IDLE
+                └─ 3 s still ► REFERENCE: 5 solid, controlled reps
+REFERENCE ──main──► cancel → IDLE
+          ──5 agreeing reps──► WAITING
+WAITING   ──main──► SET: every rep graded live
+SET       ──main──► summary → IDLE
+
+Anywhere: hold calibration 5 s ──► CALIBRATION WAITING
+             ├─ calibration press ─► rest the sensor on each of its 6 sides, ~2 s each
+             │                       → saved to flash (or rejected, old one kept) → IDLE
+             └─ main ──────────────► cancel, nothing changed → IDLE
+```
+
+| LED                       | Meaning |
+|---------------------------|---------|
+| short blink every 2 s     | idle - press main to start |
+| fast blink                | tare - hold still |
+| solid                     | reference reps (or serial recording) |
+| double blink              | reference done - press main for the set |
+| dark                      | set running; after each rep: 1 long = GOOD, 2 = DECENT, 3 fast = BAD |
+| triple blink              | calibration waiting - press the calibration button |
+| 250 ms on/off             | calibrating - rest it on each side |
+| 1 s of rapid blinking     | the set auto-stopped (see below) |
+
+The calibration hold works from any state: a set in progress prints its summary first,
+a serial recording is stopped. Letting go before 5 s does nothing, so bumping the button
+is harmless. Every message (reps, grades, summary) is also printed over USB serial.
+
+Once tare finishes, the device also **stops the set by itself** on absurd movement:
+the same drop / tumbling / rolled-over rules as the PC logger (see section 3). Reps graded
+before that still count in the summary.
 
 ## 1. Flash the firmware
 
@@ -76,6 +126,10 @@ python tools/calibrate_imu.py
 
 Rest the sensor on each of its 6 faces when asked. It saves `tools/imu_cal.json`, and
 `analyze.py` uses it automatically from then on.
+
+The device keeps its own calibration in flash: hold the calibration button 5 s (or send
+`c` over serial) and rest it on each side. Until one is saved, the firmware uses the
+calibration measured on the original board.
 
 ## 3. Record
 
