@@ -1,0 +1,7 @@
+{
+  "name": "RepScorer",
+  "version": "0.1.0",
+  "description": "Good/decent/bad rep grading for Swole-o-gatchi",
+  "frameworks": "*",
+  "platforms": "*"
+}

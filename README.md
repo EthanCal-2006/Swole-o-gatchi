@@ -1,0 +1,173 @@
+# Swole-o-gatchi
+
+A Tamagotchi you feed with good reps. An ESP32 + MPU-6050 (GY-521) clips onto the
+weight, tracks its height, and grades every rep:
+
+Each set starts with **5 reference reps**: solid, controlled, full range. They are
+the *only* standard of quality - there are no fixed inch or second thresholds. From
+them the analyzer takes:
+
+* **range of motion** - the shortest reference *travel*: how far the weight moved from
+  the top of a rep to its bottom. Each rep is judged only by its own travel, never by
+  absolute height, so slow drift of the height track can't affect grades.
+* **negative** - the shortest reference negative
+
+| Grade  | Both measures (range, negative)            |
+|--------|--------------------------------------------|
+| GOOD   | matches the reference, within how much the reference reps themselves varied |
+| DECENT | at least 75% of the reference              |
+| BAD    | anything else                              |
+
+Doing *more* than the reference (more travel, a slower negative) is never penalized.
+A pause at the top is shown in the report but isn't required for any grade. A
+reference rep that is more than 25% off the others is treated as a fluke and ignored
+for that measure, so one sloppy reference rep can't lower the bar. The GOOD slack is never smaller than what the tracker can
+resolve (0.5 in, 0.05 s) - that's sensor precision, not a quality standard.
+Settings live in `tools/rules.json` (`decent_frac`, `ref_outlier_frac`, and the two
+precision values).
+
+## Project layout
+
+```
+src/main.cpp                 ESP32 firmware: streams IMU data at 200 Hz over USB
+lib/RepScorer/               C++ grading rules (for on-device scoring later)
+test/test_rep_scorer/        C++ unit tests        ->  pio test -e native
+tools/logger.py              records the ESP32 stream to data/<label>_NN.csv
+tools/analyze.py             height track, rep detection, grades, plot
+tools/swole/                 analysis library (orientation, ZUPT, reps, scorer, synthetic data)
+tools/tests/                 Python tests          ->  python -m pytest tools/tests
+tools/rules.json             grading rules
+data/                        your recordings (+ plots)
+```
+
+## Wiring (GY-521 -> ESP32 DevKit)
+
+| GY-521 | ESP32 |
+|--------|-------|
+| VCC    | 3V3   |
+| GND    | GND   |
+| SCL    | D22   |
+| SDA    | D21   |
+
+Leave AD0, XDA, XCL and INT unconnected.
+
+## 1. Flash the firmware
+
+In VS Code: PlatformIO **Upload** (-> arrow in the bottom bar). Then open the serial
+monitor (plug icon). You should see `# chip WHO_AM_I=0x68 (MPU-6050)` and `# READY`.
+Type `r` to stream data, `s` to stop. Lying flat, `az` should read about 9.8.
+**Close the serial monitor** before using the logger.
+
+## 2. Install the Python tools (once)
+
+```
+pip install -r tools/requirements.txt
+```
+
+## 2b. Calibrate the accelerometer (once, ~2 minutes)
+
+Many GY-521 boards don't read exactly 1 g at rest (this one reads ~8.0 m/s^2 instead
+of 9.81). The analyzer rescales automatically, but a proper per-axis calibration is
+better:
+
+```
+python tools/calibrate_imu.py
+```
+
+Rest the sensor on each of its 6 faces when asked. It saves `tools/imu_cal.json`, and
+`analyze.py` uses it automatically from then on.
+
+## 3. Record
+
+```
+python tools/logger.py --label curl_clean
+```
+
+1. Hold the weight still until the logger says GO (3 s). If the weight moves, the
+   countdown restarts - a little shaking in place is fine.
+2. **5 solid, controlled reference reps** (full range, controlled negative), then
+   pause 2-3 s. The logger prompts you for these.
+3. Your set.
+4. Hold still 2 s **before** setting the weight down, then press **Enter** to stop
+   (Ctrl+C also works, except in Git Bash - use `winpty python ...` there).
+
+Recording **stops by itself** on absurd movement after GO, and the analyzer ignores
+everything from that moment on:
+
+| Trigger | Rule | Normal sets reach |
+|---------|------|-------------------|
+| drop | near-weightless (< 2 m/s^2) for 0.2 s - a 1 ft fall | 0.15 s |
+| tumbling | rotating faster than ~460 deg/s | ~350 deg/s |
+| rolled over | tilted 45 deg beyond anything earlier in the set, for 1 s | - (learned per set) |
+
+Hard bumps (up to the sensor's 4 g limit) and brief weightless turnarounds happen in
+normal sets, so they don't stop recording on their own. The tilt check needs the first
+8 s of the set to learn how far your lift normally tilts.
+
+Tips from real recordings:
+* The first still must be truly still - rest the weight against your thigh or the bench.
+* A brief pause at the bottom of each rep (even 0.1 s) gives the tracker a reset point.
+* Anything after the last stop (e.g. dropping the dumbbell on the floor) is ignored.
+
+Film the set next to a tape measure the first few times so you can check accuracy.
+
+## 4. Analyze
+
+```
+python tools/analyze.py data/curl_clean_01.csv
+python tools/analyze.py --demo          # synthetic set, no hardware needed
+python tools/analyze.py data/old_01.csv --ref-reps 1    # older recordings: 1 calibration rep
+```
+
+The report lists the reference reps as `REF`, the reference range, and warnings if a
+reference rep was ignored as a fluke. Each working rep's notes say which measure fell
+short of the reference. The plot draws each rep's travel as a bar, labelled in inches.
+
+Add `--debug` to see every candidate stop and why it was accepted or rejected.
+
+Prints a per-rep table (grade, travel, how far short of the reference travel, stop
+time, negative time, why it wasn't GOOD) and saves a plot next to the CSV.
+
+## How height is measured
+
+1. Gyro bias and gravity are measured during the still period at the start.
+2. A Madgwick filter tracks orientation (accelerometer trusted only when still).
+3. Acceleration is rotated to the world frame, gravity removed, and integrated.
+4. **Zero-velocity updates:** wherever the weight is confirmed stopped, velocity is
+   pinned to 0 and drift in between is removed. A quiet period only counts as a stop
+   if speed is ~0 *and* the weight changes direction around it - a slow, steady
+   negative also has almost no acceleration and must not be mistaken for a stop.
+   **Touch-and-go reps** (no pause at all) are handled too: in a curl the forearm
+   swings ~110 deg each way, and wherever that rotation reverses the weight is at the
+   top or bottom with zero vertical speed. The gyro sees these turnarounds directly,
+   so they are used as extra zero-velocity points. (Lifts that barely rotate, like a
+   machine press, still need a brief pause at the bottom.)
+5. Accelerometer bias is estimated from the stops (the weight rests in different
+   orientations at the top and bottom) and removed in a second pass.
+
+### Tested accuracy
+
+On a real 25 lb dumbbell curl set the bottoms of all reps land within ~1 in of each
+other and the curl travel reads ~21-24 in.
+
+Synthetic sets (realistic MPU-6050 noise and bias, 16 in ROM, max height error):
+
+| Negative | dumbbell (rotates a little) | machine / no rotation |
+|----------|-----------------------------|-----------------------|
+| 1-3 s    | < 1 in                      | < 1 in                |
+| 4 s      | 2-4 in                      | fails                 |
+| 5 s+     | fails                       | fails                 |
+
+**Known limit:** an IMU can't tell a very slow, perfectly steady movement from standing
+still. For slow (4 s+) negatives - especially on machines - add a VL53L1X
+time-of-flight distance sensor for height and keep the IMU for timing.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---------|-------------|
+| Height drifts far below 0 | Fixed Nov 2026 (see `tools/tests/test_real_world.py`). Run with `--debug`; if most stops say "moving (speed too high)", pause briefly at the bottom of each rep. |
+| "no still period at the start" | Hold the weight completely still for 2-3 s before the first rep. |
+| "accelerometer reads X at rest" | Run `tools/calibrate_imu.py`. |
+| "hit its range limit" | The weight was set down hard - harmless if it happens after the set. |
+| "ignored the last N s" | No stop after the final movement; hold still 2 s before setting the weight down. |

@@ -1,0 +1,6 @@
+{
+  "decent_frac": 0.75,
+  "ref_outlier_frac": 0.25,
+  "height_precision_in": 0.5,
+  "time_precision_s": 0.05
+}

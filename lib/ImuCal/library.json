@@ -1,0 +1,7 @@
+{
+  "name": "ImuCal",
+  "version": "0.1.0",
+  "description": "6-face accelerometer offset + scale calibration for Swole-o-gatchi",
+  "frameworks": "*",
+  "platforms": "*"
+}

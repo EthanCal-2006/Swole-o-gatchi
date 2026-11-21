@@ -1,0 +1,57 @@
+# label=curl
+# started=2026-11-20T17:58:03
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  travel 23.6 in  negative 1.51 s
+# REF 2/5  trav=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200 Hz, accel +/-4 g, # chip WHO_AM_I=0x68 (MPU-6050)
+# config: 200,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF 44 Hz
+# format: D,t_us,ax,ay,az,gx,gy,gz gyro +/-500 dps, DLPF _cal=none (send 'c' to calibrate)
+# temp_c=28.2
+# commands: r=record s=stop i=info c=calibrate x=abort-cal z=erase-cal
+t_us,ax,ay,az,gx,gy,gz
+# busy - finish calibration ('x') or the app set (button) first
