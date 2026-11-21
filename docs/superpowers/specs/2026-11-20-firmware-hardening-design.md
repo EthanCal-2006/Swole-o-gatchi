@@ -18,7 +18,7 @@ should land on code that is tested on the PC, not on a monolith.
 ## Goals
 
 1. **Calibration button (new).** A second push button on **GPIO23** (to GND, internal
-   pull-up). Pressing it **during the app's tare** enters calibration mode, which
+   pull-up). **Holding it for 5 s, at any time,** enters calibration mode, which
    waits. Pressing it again starts a 6-face calibration that works exactly like the
    existing `c` serial command (rest the sensor on each of its 6 sides in any order;
    each is captured after 1 s of stillness). The result is fitted, checked, and saved
@@ -45,8 +45,8 @@ should land on code that is tested on the PC, not on a monolith.
 
 - Any change in rep counts or grades on the existing recordings. The existing
   `test_rep_tracker` results must be identical.
-- A calibration that can be wiped by accident: a stray press mid-set must never start
-  or change a calibration.
+- A calibration that can be wiped by accident: a tap or bump of the calibration button
+  must never start or change a calibration — only a deliberate 5 s hold does.
 - Breaking the PC tools: `tools/logger.py` and `tools/calibrate_imu.py` must keep
   working against the serial protocol (`r s i c x z`, `D,...` lines, `# key=value`
   metadata, `# CAL ...` lines).
@@ -82,26 +82,39 @@ gain because the press itself nudges the sensor).
 ### Button flow (decided by the lifter)
 
 ```
+App stages (main button, as now):
 IDLE ──main──► TARE (hold still 3 s; restarts if you move)
-                ├─ main ─────────► cancel → IDLE                    (as now)
-                ├─ 3 s still ────► REFERENCE (5 reps)               (as now)
-                └─ cal ──────────► CAL WAITING
-                                     ├─ cal ──► CALIBRATING (6 faces, auto-capture)
-                                     │            ├─ fit OK  → save to flash → TARE (restart)
-                                     │            ├─ rejected → keep old cal  → TARE (restart)
-                                     │            └─ main    → abort, no change → IDLE
-                                     └─ main ─► cancel, no change → IDLE
-REFERENCE ──main──► cancel → IDLE                                   (as now)
+                ├─ main ─────────► cancel → IDLE
+                └─ 3 s still ────► REFERENCE (5 reps)
+REFERENCE ──main──► cancel → IDLE
           ──5 agreeing reps──► WAITING
 WAITING   ──main──► SET
 SET       ──main──► summary → IDLE
+
+Calibration (from ANY state above, and from serial recording):
+── hold cal 5 s ──► (leave the current state, see below) ──► CAL WAITING
+                      ├─ cal press ──► CALIBRATING (6 faces, auto-capture)
+                      │                 ├─ fit OK   → save to flash → IDLE
+                      │                 ├─ rejected → keep old cal  → IDLE
+                      │                 └─ main     → abort, no change → IDLE
+                      └─ main ───────► cancel, no change → IDLE
 ```
 
-- The calibration button does something **only in TARE and CAL WAITING / CALIBRATING
-  as shown**. Everywhere else it is ignored (a one-line `#` serial note is fine).
-- Both buttons act on press (25 ms debounce, as now). No holds.
-- After calibration (success or rejection) tare restarts, now using the current
-  calibration, because the lifter was in the middle of starting a set.
+- **The hold:** the calibration button must be held continuously for 5 s. Calibration
+  mode is entered the moment 5 s is reached (the LED switches to the CAL WAITING
+  pattern, so the lifter knows to let go); the release that follows is ignored.
+  Releasing before 5 s does nothing at all. A short press of the calibration button
+  only means something inside CAL WAITING (it starts the capture).
+- **Leaving the current state at the 5 s mark** (lifter's decision: "can be activated
+  at any time"):
+  - IDLE, TARE, REFERENCE, WAITING: abandoned silently (`# APP END (calibration)`).
+  - SET: the summary is printed first, so graded reps aren't lost, then calibration.
+  - serial RECORDING: stopped (`# REC STOP ...` as for `s`), then calibration.
+  - already in CAL WAITING / CALIBRATING (either kind): the hold does nothing.
+- The main button acts on press (25 ms debounce, as now).
+- After calibration (success or rejection) the device returns to **IDLE**, because
+  calibration can now start from anywhere and the lifter wasn't necessarily starting a
+  set. The next set uses the new calibration.
 - A rejected fit prints the same reason the `c` command prints today and keeps the
   previous calibration.
 - Face captures use **raw (uncalibrated)** accel, exactly as the `c` command does.
@@ -165,7 +178,8 @@ class App {
  public:
   void begin(Sink& sink, const imucal::AccelCal& saved);
   void mainButton(uint32_t ms);
-  void calButton(uint32_t ms);
+  void calButton(bool down, uint32_t ms);               // debounced level; App times the 5 s hold
+  void tick(uint32_t ms);                               // lets the hold complete while still held
   void command(char c, uint32_t ms);                    // r s i c x z
   void sample(uint32_t us, const float rawAcc[3], const float gyr[3]);
   bool sampling() const;                                // main.cpp reads the IMU only when true
@@ -190,12 +204,16 @@ needs those can be printed by `main.cpp` around the app's part.
   - main press in TARE / REFERENCE → IDLE
   - a real recording replayed through `App` gives the same reps and grades as
     `test_rep_tracker` (flow didn't change behaviour)
-  - cal press in REFERENCE, WAITING, SET, IDLE → ignored, state unchanged
-  - cal press in TARE → CAL WAITING; main press there → IDLE, nothing saved
-  - cal, cal, then six synthetic still faces → `saveCal` called once with a plausible
-    fit → back in TARE
+  - cal held 4.9 s then released, in every state → nothing happens, state unchanged
+  - cal held 5 s from IDLE, TARE, REFERENCE, WAITING → CAL WAITING; the release after
+    is ignored; main press there → IDLE, nothing saved
+  - cal held 5 s in SET → summary printed, then CAL WAITING
+  - cal held 5 s while recording → `# REC STOP`, then CAL WAITING
+  - cal held 5 s while already calibrating → nothing changes
+  - hold 5 s, press, then six synthetic still faces → `saveCal` called once with a
+    plausible fit → IDLE
   - an implausible set of faces → rejected, `saveCal` not called, previous calibration
-    still in use → back in TARE
+    still in use → IDLE
   - main press during CALIBRATING → IDLE, nothing saved
   - a synthetic drop during SET → summary + auto-stop line → IDLE
   - serial `c` from idle → calibrates → back to IDLE (not TARE)
@@ -204,8 +222,9 @@ needs those can be printed by `main.cpp` around the app's part.
 ## Hardware check (manual, after flashing)
 
 Short list for the lifter: wire GPIO23 button; a full set still works as before; a
-calibration from tare saves (shown by `i`) and survives a reboot; a cal press mid-set
-does nothing; dropping the dumbbell onto a cushion during a set auto-stops it.
+5 s calibration hold saves (shown by `i`) and survives a reboot; a quick tap of the
+calibration button mid-set does nothing; a 5 s hold mid-set prints the summary and
+enters calibration; dropping the dumbbell onto a cushion during a set auto-stops it.
 
 ## Left to the builder
 
