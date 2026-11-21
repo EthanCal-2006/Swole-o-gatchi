@@ -71,6 +71,11 @@ class App {
   // recording
   uint32_t sampleCount_ = 0;
 
+  // calibration button
+  static constexpr uint32_t CAL_HOLD_MS = 5000;
+  bool calDown_ = false, calHoldFired_ = false;
+  uint32_t calPressMs_ = 0;
+
   // calibration
   imucal::StillWindow calWindow_{200, 0.05f, 0.02f};   // 1 s still at 200 Hz
   imucal::FaceSet calFaces_{0.9f};                     // pose within ~25 deg of a face

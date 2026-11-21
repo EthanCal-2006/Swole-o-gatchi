@@ -19,6 +19,7 @@ void App::begin(Sink& sink, const imucal::AccelCal& saved) {
   sampleCount_ = 0;
   blinkCount_ = 0;
   needStart_ = false;
+  calDown_ = calHoldFired_ = false;
 }
 
 void App::say(const char* fmt, ...) {
@@ -56,7 +57,9 @@ void App::command(char c, uint32_t ms) {
       say("# commands: r=record s=stop i=info c=calibrate x=abort-cal z=erase-cal");
       break;
     case 'c': startCalibration(); break;
-    case 'x': if (state_ == State::Calibrating) endCalibration("# CAL ABORTED"); break;
+    case 'x':
+      if (state_ == State::Calibrating || state_ == State::CalWaiting) endCalibration("# CAL ABORTED");
+      break;
     case 'z':
       sink_->eraseCal();
       accelCal_ = imucal::AccelCal();
@@ -71,9 +74,11 @@ void App::mainButton(uint32_t ms) {
   ms_ = ms;
   switch (state_) {
     case State::Recording:
-    case State::Calibrating:
-    case State::CalWaiting:
       say("# button ignored while recording/calibrating");
+      break;
+    case State::CalWaiting:
+    case State::Calibrating:
+      endCalibration("# CAL ABORTED");
       break;
     case State::Idle:
       say("# APP START");
@@ -87,8 +92,37 @@ void App::mainButton(uint32_t ms) {
   }
 }
 
-void App::calButton(bool, uint32_t) {}
-void App::tick(uint32_t) {}
+// The calibration button: a 5 s hold enters calibration mode from any state; a press
+// while calibration is waiting starts the capture.
+void App::calButton(bool down, uint32_t ms) {
+  ms_ = ms;
+  calDown_ = down;
+  if (!down) return;
+  calPressMs_ = ms;
+  calHoldFired_ = false;
+  if (state_ == State::CalWaiting) {
+    calHoldFired_ = true;          // this press starts the capture; holding it on does nothing more
+    startCalibration();
+  }
+}
+
+void App::tick(uint32_t ms) {
+  if (!calDown_ || calHoldFired_ || ms - calPressMs_ < CAL_HOLD_MS) return;
+  calHoldFired_ = true;
+  ms_ = ms;
+  switch (state_) {
+    case State::CalWaiting:
+    case State::Calibrating: return;                 // already calibrating
+    case State::Tare:
+    case State::Reference:
+    case State::Waiting:
+    case State::Set: endApp("calibration"); break;   // a set prints its summary first
+    case State::Recording: stopRecording(); break;
+    case State::Idle: break;
+  }
+  setState(State::CalWaiting);
+  say("# CAL READY: press the calibration button to start, main button to cancel");
+}
 
 void App::sample(uint32_t us, const float rawAcc[3], const float gyr[3]) {
   ms_ = us / 1000;
@@ -133,7 +167,8 @@ void App::stopRecording() {
 // ---- 6-face calibration ---------------------------------------------------------------
 
 void App::startCalibration() {
-  if (state_ != State::Idle && state_ != State::Recording && state_ != State::Calibrating) {
+  if (state_ != State::Idle && state_ != State::Recording && state_ != State::Calibrating &&
+      state_ != State::CalWaiting) {
     say("# busy with the app set - press the button to end it first");
     return;
   }

@@ -216,6 +216,208 @@ void test_led_patterns() {
   TEST_ASSERT_FALSE(app.ledOn(4000 + 300));
 }
 
+// ---- calibration button: 5 s hold, any time ----------------------------------------
+
+// Replays a real set to reach Waiting, or Set with 5 graded reps.
+static bool replayTo(State target) {
+  std::vector<Sample> s;
+  float tare = 0;
+  if (!loadRecording("real_curl_calibrated_rest.csv", s, tare)) return false;
+  startFresh();
+  bool started = false;
+  for (auto& x : s) {
+    nowUs = 1000000 + (uint32_t)(x.t * 1e6f);
+    if (!started && x.t >= tare) { app.mainButton(ms()); started = true; }
+    app.sample(nowUs, x.raw, x.g);
+    if (app.state() == State::Waiting) {
+      if (target == State::Waiting) return true;
+      app.mainButton(ms());
+    }
+  }
+  nowUs += 5000;
+  return app.state() == target;
+}
+
+static void reach(State s) {
+  switch (s) {
+    case State::Idle: startFresh(); break;
+    case State::Tare: startFresh(); app.mainButton(ms()); break;
+    case State::Reference: startFresh(); app.mainButton(ms()); still(3.2f); break;
+    case State::Waiting:
+    case State::Set: if (!replayTo(s)) TEST_IGNORE_MESSAGE("recording not found"); break;
+    case State::Recording: startFresh(); app.command('r', ms()); break;
+    default: break;
+  }
+  TEST_ASSERT_EQUAL(s, app.state());
+}
+
+static const char* stateName(State s) {
+  static const char* n[] = {"Idle", "Recording", "Tare", "Reference", "Waiting", "Set", "CalWaiting", "Calibrating"};
+  return n[(int)s];
+}
+
+void test_short_hold_does_nothing_anywhere() {
+  const State states[] = {State::Idle, State::Tare, State::Reference, State::Waiting, State::Set, State::Recording};
+  for (State s : states) {
+    reach(s);
+    const size_t before = sink.lines.size();
+    const uint32_t t0 = ms();
+    app.calButton(true, t0);
+    for (uint32_t dt = 0; dt <= 4900; dt += 100) app.tick(t0 + dt);
+    app.calButton(false, t0 + 4900);
+    app.tick(t0 + 6000);
+    TEST_ASSERT_EQUAL_MESSAGE(s, app.state(), stateName(s));
+    TEST_ASSERT_EQUAL_MESSAGE(before, sink.lines.size(), stateName(s));
+  }
+}
+
+// holds the calibration button until 5 s, checking it fires while still held
+static void hold5(uint32_t t0) {
+  app.calButton(true, t0);
+  app.tick(t0 + 4999);
+  TEST_ASSERT_NOT_EQUAL(State::CalWaiting, app.state());
+  app.tick(t0 + 5000);
+}
+
+void test_hold_from_each_state_enters_cal_waiting() {
+  const State states[] = {State::Idle, State::Tare, State::Reference, State::Waiting};
+  for (State s : states) {
+    reach(s);
+    const uint32_t t0 = ms();
+    hold5(t0);
+    TEST_ASSERT_EQUAL_MESSAGE(State::CalWaiting, app.state(), stateName(s));
+    TEST_ASSERT_TRUE(sink.has("# CAL READY"));
+    if (s != State::Idle) TEST_ASSERT_TRUE_MESSAGE(sink.has("# APP END (calibration)"), stateName(s));
+    app.calButton(false, t0 + 5300);              // letting go starts nothing
+    app.tick(t0 + 6000);
+    TEST_ASSERT_EQUAL(State::CalWaiting, app.state());
+    TEST_ASSERT_FALSE(app.sampling());
+    const uint32_t base = (ms() / 1500 + 1) * 1500;   // triple blink
+    TEST_ASSERT_TRUE(app.ledOn(base + 550));
+    TEST_ASSERT_FALSE(app.ledOn(base + 700));
+  }
+}
+
+void test_hold_mid_set_prints_summary_first() {
+  reach(State::Set);
+  hold5(ms());
+  TEST_ASSERT_EQUAL(State::CalWaiting, app.state());
+  const int summary = sink.indexOf("# APP SUMMARY"), ready = sink.indexOf("# CAL READY");
+  TEST_ASSERT_TRUE(summary >= 0);
+  TEST_ASSERT_TRUE(summary < ready);
+}
+
+void test_hold_while_recording_stops_recording() {
+  reach(State::Recording);
+  still(0.01f);                                   // 2 samples
+  hold5(ms());
+  TEST_ASSERT_TRUE(sink.has("# REC STOP samples=2"));
+  TEST_ASSERT_TRUE(sink.indexOf("# REC STOP") < sink.indexOf("# CAL READY"));
+  TEST_ASSERT_EQUAL(State::CalWaiting, app.state());
+}
+
+void test_hold_while_calibrating_is_ignored() {
+  startFresh();
+  app.command('c', ms());
+  const size_t before = sink.lines.size();
+  hold5(ms());
+  TEST_ASSERT_EQUAL(State::Calibrating, app.state());
+  TEST_ASSERT_EQUAL(before, sink.lines.size());
+}
+
+void test_cal_waiting_main_press_cancels() {
+  startFresh();
+  hold5(ms());
+  app.calButton(false, ms() + 5100);
+  app.mainButton(ms() + 6000);
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  TEST_ASSERT_TRUE(sink.has("# CAL ABORTED"));
+  hold5(ms() + 7000);                             // serial 'x' cancels too
+  app.command('x', ms() + 13000);
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  TEST_ASSERT_EQUAL_INT(0, sink.saves);
+}
+
+void test_main_press_while_calibrating_aborts() {
+  startFresh();
+  hold5(ms());
+  app.calButton(false, ms() + 5100);
+  app.calButton(true, ms() + 6000);
+  TEST_ASSERT_EQUAL(State::Calibrating, app.state());
+  still(1.5f);
+  app.mainButton(ms());
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  TEST_ASSERT_TRUE(sink.has("# CAL ABORTED"));
+  TEST_ASSERT_EQUAL_INT(0, sink.saves);
+}
+
+void test_button_calibration_saves_and_returns_to_idle() {
+  startFresh();
+  hold5(ms());
+  app.calButton(false, ms() + 5100);
+  app.calButton(true, ms() + 6000);               // the start press
+  TEST_ASSERT_EQUAL(State::Calibrating, app.state());
+  TEST_ASSERT_TRUE(sink.has("# CAL START"));
+  app.calButton(false, ms() + 6200);
+  faces(TS_OK);
+  TEST_ASSERT_EQUAL_INT(1, sink.saves);
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  for (int i = 0; i < 3; i++) {
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, TB[i], app.calibration().b[i]);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, TS_OK[i], app.calibration().s[i]);
+  }
+}
+
+void test_rejected_fit_keeps_old_calibration() {
+  imucal::AccelCal old;
+  old.b[0] = 0.1f; old.b[1] = 0.2f; old.b[2] = 0.3f;
+  startFresh(old);
+  hold5(ms());
+  app.calButton(false, ms() + 5100);
+  app.calButton(true, ms() + 6000);
+  app.calButton(false, ms() + 6200);
+  const float tsBad[3] = {2.0f, 2.0f, 2.0f};
+  faces(tsBad);
+  TEST_ASSERT_TRUE(sink.has("# CAL REJECTED"));
+  TEST_ASSERT_EQUAL_INT(0, sink.saves);
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  for (int i = 0; i < 3; i++) {
+    TEST_ASSERT_EQUAL_FLOAT(old.b[i], app.calibration().b[i]);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, app.calibration().s[i]);
+  }
+}
+
+void test_hold_spanning_a_state_change_still_fires() {
+  reach(State::Set);
+  const uint32_t t0 = ms();
+  app.calButton(true, t0);
+  app.mainButton(t0 + 2000);                      // set ends while the hold goes on
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  app.tick(t0 + 5000);
+  TEST_ASSERT_EQUAL(State::CalWaiting, app.state());
+}
+
+void test_hold_survives_millis_wraparound() {
+  startFresh();
+  const uint32_t t0 = 0xFFFFF000u;
+  app.calButton(true, t0);
+  app.tick(t0 + 4999u);
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  app.tick(t0 + 5000u);                           // wraps past 0
+  TEST_ASSERT_EQUAL(State::CalWaiting, app.state());
+}
+
+void test_serial_c_in_cal_waiting_starts_capture() {
+  startFresh();
+  hold5(ms());
+  app.calButton(false, ms() + 5100);
+  app.command('r', ms() + 5500);
+  TEST_ASSERT_EQUAL(State::CalWaiting, app.state());
+  TEST_ASSERT_TRUE(sink.has("# busy"));
+  app.command('c', ms() + 6000);
+  TEST_ASSERT_EQUAL(State::Calibrating, app.state());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_main_press_from_idle_starts_tare);
@@ -225,5 +427,17 @@ int main(int, char**) {
   RUN_TEST(test_record_streams_D_lines);
   RUN_TEST(test_serial_c_calibrates_and_returns_to_idle);
   RUN_TEST(test_led_patterns);
+  RUN_TEST(test_short_hold_does_nothing_anywhere);
+  RUN_TEST(test_hold_from_each_state_enters_cal_waiting);
+  RUN_TEST(test_hold_mid_set_prints_summary_first);
+  RUN_TEST(test_hold_while_recording_stops_recording);
+  RUN_TEST(test_hold_while_calibrating_is_ignored);
+  RUN_TEST(test_cal_waiting_main_press_cancels);
+  RUN_TEST(test_main_press_while_calibrating_aborts);
+  RUN_TEST(test_button_calibration_saves_and_returns_to_idle);
+  RUN_TEST(test_rejected_fit_keeps_old_calibration);
+  RUN_TEST(test_hold_spanning_a_state_change_still_fires);
+  RUN_TEST(test_hold_survives_millis_wraparound);
+  RUN_TEST(test_serial_c_in_cal_waiting_starts_capture);
   return UNITY_END();
 }
