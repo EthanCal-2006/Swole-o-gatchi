@@ -32,6 +32,7 @@ void App::say(const char* fmt, ...) {
 
 void App::setState(State s) {
   state_ = s;
+  autoStopLed_ = false;
   if (s != State::Set) blinkCount_ = 0;    // a pending grade blink never masks a state pattern
 }
 
@@ -250,11 +251,12 @@ void App::enterApp(State s) {
   }
 }
 
-void App::endApp(const char* why) {
+void App::endApp(const char* why, const char* note) {
   if (state_ == State::Set && setReps_ > 0)
     say("# APP SUMMARY: %d reps - %d good, %d decent, %d bad", setReps_,
         setCounts_[(int)swole::Grade::Good], setCounts_[(int)swole::Grade::Decent],
         setCounts_[(int)swole::Grade::Bad]);
+  if (note) say("%s", note);
   say("# APP END (%s)", why);
   setState(State::Idle);
 }
@@ -271,12 +273,23 @@ void App::appStep(uint32_t us, const float raw[3], const float g[3]) {
       tare_.gravity(grav);
       tare_.gyroBias(bias);
       tracker_.begin(grav, bias);
+      monitor_.reset();
       enterApp(State::Reference);
     }
     return;
   }
+  if (monitor_.update(t, a, g)) { autoStop(); return; }
   reptrack::Rep rep;
   if (tracker_.update(t, a, g, rep)) onRep(rep);
+}
+
+// Absurd movement (drop, tumble, rolled over): end the set; reps graded so far stand.
+void App::autoStop() {
+  char note[160];
+  snprintf(note, sizeof note, "# APP AUTO-STOP: %s", monitor_.reason());
+  endApp("auto-stop", note);
+  autoStopLed_ = true;
+  autoStopMs_ = ms_;
 }
 
 void App::onRep(const reptrack::Rep& r) {
@@ -321,7 +334,9 @@ bool App::ledOn(uint32_t ms) const {
     if (el < period * blinkCount_) return (el % period) < blinkOnMs_;
   }
   switch (state_) {
-    case State::Idle: return (ms % 2000) < 150;                    // slow heartbeat: press to start
+    case State::Idle:
+      if (autoStopLed_ && ms - autoStopMs_ < 1000) return (ms % 100) < 50;   // just auto-stopped
+      return (ms % 2000) < 150;                                    // slow heartbeat: press to start
     case State::Recording: return true;
     case State::Tare: return (ms % 200) < 100;                     // fast blink: hold still
     case State::Reference: return true;                            // solid: reference reps

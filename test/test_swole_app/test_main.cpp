@@ -418,6 +418,100 @@ void test_serial_c_in_cal_waiting_starts_capture() {
   TEST_ASSERT_EQUAL(State::Calibrating, app.state());
 }
 
+// ---- auto-stop ---------------------------------------------------------------------
+
+// Feeds one calibrated sample as raw (the fallback calibration = CAL_B/CAL_S applies).
+static void feedTrue(const float a[3], const float g[3]) {
+  float raw[3];
+  for (int i = 0; i < 3; i++) raw[i] = a[i] / CAL_S[i] + CAL_B[i];
+  feed(raw, g);
+}
+
+// A dropped weight: 0.3 s of free fall, a hard landing, then resting on its side.
+// Returns the ms at which the app left its state (0 if it never did).
+static uint32_t drop() {
+  const State before = app.state();
+  uint32_t leftAt = 0;
+  auto step = [&](const float a[3], const float g[3]) {
+    feedTrue(a, g);
+    if (!leftAt && app.state() != before) leftAt = ms();
+  };
+  for (int i = 0; i < 60; i++) {
+    const float a[3] = {noise(0.2f), noise(0.2f), noise(0.2f)}, g[3] = {0.5f, 0.2f, 0.1f};
+    step(a, g);
+  }
+  for (int i = 0; i < 4; i++) {
+    const float a[3] = {25, 12, 30}, g[3] = {3, 1, 0.5f};
+    step(a, g);
+  }
+  for (int i = 0; i < 600; i++) {
+    const float a[3] = {9.81f + noise(0.03f), noise(0.03f), noise(0.03f)}, g[3] = {0, 0, 0};
+    step(a, g);
+  }
+  return leftAt;
+}
+
+void test_drop_mid_set_auto_stops() {
+  reach(State::Set);
+  drop();
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  const int summary = sink.indexOf("# APP SUMMARY"), stop = sink.indexOf("# APP AUTO-STOP: free fall");
+  TEST_ASSERT_TRUE(summary >= 0);
+  TEST_ASSERT_TRUE(stop > summary);
+  TEST_ASSERT_TRUE(sink.has("# APP END (auto-stop)"));
+}
+
+void test_drop_during_reference_auto_stops() {
+  reach(State::Reference);
+  drop();
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  TEST_ASSERT_TRUE(sink.has("# APP AUTO-STOP: free fall"));
+}
+
+void test_real_set_does_not_auto_stop() {
+  std::vector<Sample> s;
+  float tare = 0;
+  if (!loadRecording("real_curl_calibrated_rest.csv", s, tare)) TEST_IGNORE_MESSAGE("recording not found");
+  replayTo(State::Set);
+  TEST_ASSERT_FALSE(sink.has("# APP AUTO-STOP"));
+  TEST_ASSERT_EQUAL(State::Set, app.state());
+}
+
+void test_calibration_never_auto_stops() {
+  startFresh();
+  hold5(ms());
+  app.calButton(false, ms() + 5100);
+  app.calButton(true, ms() + 6000);
+  app.calButton(false, ms() + 6200);
+  faces(TS_OK);
+  TEST_ASSERT_FALSE(sink.has("# APP AUTO-STOP"));
+  TEST_ASSERT_EQUAL_INT(1, sink.saves);
+}
+
+void test_recording_never_auto_stops() {
+  reach(State::Recording);
+  drop();
+  TEST_ASSERT_EQUAL(State::Recording, app.state());
+  TEST_ASSERT_FALSE(sink.has("# APP AUTO-STOP"));
+}
+
+void test_auto_stop_led() {
+  reach(State::Set);
+  const uint32_t t = drop();
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  // a moment in the first second where the rapid blink is on but the heartbeat is off
+  uint32_t m = t + 1;
+  while (!((m % 100) < 50 && (m % 2000) >= 150)) m++;
+  TEST_ASSERT_TRUE(m < t + 1000);
+  TEST_ASSERT_TRUE(app.ledOn(m));
+  // after the first second: back to the idle heartbeat
+  uint32_t h = t + 1000;
+  while (h % 2000 != 1010) h++;                   // rapid blink would be on here, heartbeat is off
+  TEST_ASSERT_FALSE(app.ledOn(h));
+  while (h % 2000 != 100) h++;
+  TEST_ASSERT_TRUE(app.ledOn(h));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_main_press_from_idle_starts_tare);
@@ -439,5 +533,11 @@ int main(int, char**) {
   RUN_TEST(test_hold_spanning_a_state_change_still_fires);
   RUN_TEST(test_hold_survives_millis_wraparound);
   RUN_TEST(test_serial_c_in_cal_waiting_starts_capture);
+  RUN_TEST(test_drop_mid_set_auto_stops);
+  RUN_TEST(test_drop_during_reference_auto_stops);
+  RUN_TEST(test_real_set_does_not_auto_stop);
+  RUN_TEST(test_calibration_never_auto_stops);
+  RUN_TEST(test_recording_never_auto_stops);
+  RUN_TEST(test_auto_stop_led);
   return UNITY_END();
 }

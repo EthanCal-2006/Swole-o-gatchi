@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 
+#include <AnomalyMonitor.h>
 #include <ImuCal.h>
 #include <RepScorer.h>
 #include <RepTracker.h>
@@ -56,7 +57,8 @@ class App {
   void finishCalibration();
   void endCalibration(const char* msg);
   void enterApp(State s);
-  void endApp(const char* why);
+  void endApp(const char* why, const char* note = nullptr);
+  void autoStop();
   void appStep(uint32_t us, const float raw[3], const float g[3]);
   void onRep(const reptrack::Rep& r);
   void calibrated(const float a[3], float out[3]) const;
@@ -89,6 +91,9 @@ class App {
   int refCount_ = 0, setReps_ = 0, setCounts_[3] = {0, 0, 0};
   bool needStart_ = false;
   uint32_t appStartUs_ = 0;
+  anomaly::AnomalyMonitor monitor_;   // auto-stop on absurd movement (after tare)
+  bool autoStopLed_ = false;
+  uint32_t autoStopMs_ = 0;
 
   // grade blinks
   uint32_t blinkStartMs_ = 0;
