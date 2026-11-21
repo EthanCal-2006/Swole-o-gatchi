@@ -1,0 +1,94 @@
+// SwoleApp — every decision the firmware makes, with no hardware in sight.
+//
+// main.cpp feeds it button presses, serial command characters and IMU samples, and
+// carries out what it asks through a Sink (serial lines, save/erase calibration) and
+// ledOn(). That keeps the whole device flow testable on the PC (test/test_swole_app).
+//
+// States:
+//   Idle         nothing running (LED heartbeat)
+//   Recording    serial 'r': streams D,... lines for tools/logger.py
+//   Tare         app: hold still 3 s
+//   Reference    app: 5 solid reference reps
+//   Waiting      app: reference set, press for the working set
+//   Set          app: every rep graded live
+//   CalWaiting   calibration armed, waiting for the start press
+//   Calibrating  6-face accelerometer calibration in progress
+#pragma once
+
+#include <stdint.h>
+
+#include <ImuCal.h>
+#include <RepScorer.h>
+#include <RepTracker.h>
+
+namespace swoleapp {
+
+enum class State { Idle, Recording, Tare, Reference, Waiting, Set, CalWaiting, Calibrating };
+
+struct Sink {
+  virtual void line(const char* text) = 0;               // one serial line, no trailing newline
+  virtual void saveCal(const imucal::AccelCal& c) = 0;   // persist to flash
+  virtual void eraseCal() = 0;
+  virtual ~Sink() = default;
+};
+
+class App {
+ public:
+  void begin(Sink& sink, const imucal::AccelCal& saved);
+  void mainButton(uint32_t ms);
+  void calButton(bool down, uint32_t ms);                // debounced level of the calibration button
+  void tick(uint32_t ms);                                // call every loop
+  void command(char c, uint32_t ms);                     // r s i c x z
+  void sample(uint32_t us, const float rawAcc[3], const float gyr[3]);
+  bool sampling() const { return state_ != State::Idle && state_ != State::CalWaiting; }
+  bool ledOn(uint32_t ms) const;
+  State state() const { return state_; }
+  const imucal::AccelCal& calibration() const { return accelCal_; }
+
+ private:
+  void say(const char* fmt, ...);
+  void setState(State s);
+  void printCal();
+  void startRecording();
+  void stopRecording();
+  void startCalibration();
+  void calibrationStep(const float a[3], const float g[3]);
+  void finishCalibration();
+  void endCalibration(const char* msg);
+  void enterApp(State s);
+  void endApp(const char* why);
+  void appStep(uint32_t us, const float raw[3], const float g[3]);
+  void onRep(const reptrack::Rep& r);
+  void calibrated(const float a[3], float out[3]) const;
+  void showGrade(swole::Grade g);
+
+  Sink* sink_ = nullptr;
+  State state_ = State::Idle;
+  imucal::AccelCal accelCal_;
+  char buf_[160];
+  uint32_t ms_ = 0;                // time of the latest input, for grade blinks
+
+  // recording
+  uint32_t sampleCount_ = 0;
+
+  // calibration
+  imucal::StillWindow calWindow_{200, 0.05f, 0.02f};   // 1 s still at 200 Hz
+  imucal::FaceSet calFaces_{0.9f};                     // pose within ~25 deg of a face
+  bool calArmed_ = true;                               // must see movement between captures
+
+  // app
+  reptrack::TareCheck tare_;
+  reptrack::Tracker tracker_;
+  swole::Calibration reference_ = {};
+  swole::RepMetrics refReps_[swole::DEFAULT_REF_REPS];
+  int refCount_ = 0, setReps_ = 0, setCounts_[3] = {0, 0, 0};
+  bool needStart_ = false;
+  uint32_t appStartUs_ = 0;
+
+  // grade blinks
+  uint32_t blinkStartMs_ = 0;
+  uint8_t blinkCount_ = 0;
+  uint16_t blinkOnMs_ = 0, blinkOffMs_ = 0;
+};
+
+}  // namespace swoleapp
