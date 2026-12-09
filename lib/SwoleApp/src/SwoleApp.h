@@ -9,13 +9,14 @@
 //   Recording    serial 'r': streams D,... lines for tools/logger.py
 //   Tare         app: hold still 3 s
 //   Reference    app: 5 solid reference reps
-//   Waiting      app: reference set, press for the working set
-//   Set          app: every rep graded live
+//   Waiting      app: reference set, set button for the next working set
+//   Set          app: every rep graded live; set button finishes it -> Waiting
 //   CalWaiting   calibration armed, waiting for the start press
 //   Calibrating  6-face accelerometer calibration in progress
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 
 #include <AnomalyMonitor.h>
 #include <ImuCal.h>
@@ -30,19 +31,37 @@ struct Sink {
   virtual void line(const char* text) = 0;               // one serial line, no trailing newline
   virtual void saveCal(const imucal::AccelCal& c) = 0;   // persist to flash
   virtual void eraseCal() = 0;
+  // Data lines ("D,t_us,ax,ay,az,gx,gy,gz") of an app session, for a PC that records it
+  // (tools/wifi_logger.py). Only produced while wantsData(), so idle boards skip the work.
+  virtual void data(const char* text) { (void)text; }
+  virtual bool wantsData() const { return false; }
   virtual ~Sink() = default;
+};
+
+// What the 128x64 OLED shows: only what's needed right now. A short title (text size 2,
+// <= 10 chars), one big value (size 4, <= 5 chars, may be empty) and a hint line
+// (size 1, <= 21 chars). Unused bytes stay zero, so two Screens compare with ==.
+struct Screen {
+  char title[11] = "";
+  char big[6] = "";
+  char hint[22] = "";
+  bool operator==(const Screen& o) const {
+    return !strcmp(title, o.title) && !strcmp(big, o.big) && !strcmp(hint, o.hint);
+  }
+  bool operator!=(const Screen& o) const { return !(*this == o); }
 };
 
 class App {
  public:
   void begin(Sink& sink, const imucal::AccelCal& saved);
-  void mainButton(uint32_t ms);
-  void calButton(bool down, uint32_t ms);                // debounced level of the calibration button
+  void setButton(uint32_t ms);                           // a press of the set button
+  void startButton(bool down, uint32_t ms);              // debounced level of the start button
   void tick(uint32_t ms);                                // call every loop
   void command(char c, uint32_t ms);                     // r s i c x z
   void sample(uint32_t us, const float rawAcc[3], const float gyr[3]);
   bool sampling() const { return state_ != State::Idle && state_ != State::CalWaiting; }
   bool ledOn(uint32_t ms) const;
+  void screen(Screen& out) const;
   State state() const { return state_; }
   const imucal::AccelCal& calibration() const { return accelCal_; }
 
@@ -57,6 +76,8 @@ class App {
   void finishCalibration();
   void endCalibration(const char* msg);
   void enterApp(State s);
+  void startPress();
+  void printSummary();
   void endApp(const char* why, const char* note = nullptr);
   void autoStop();
   void appStep(uint32_t us, const float raw[3], const float g[3]);
@@ -73,7 +94,8 @@ class App {
   // recording
   uint32_t sampleCount_ = 0;
 
-  // calibration button
+  // start button: a short press (released within START_PRESS_MS) or a CAL_HOLD_MS hold
+  static constexpr uint32_t START_PRESS_MS = 1000;
   static constexpr uint32_t CAL_HOLD_MS = 5000;
   bool calDown_ = false, calHoldFired_ = false;
   uint32_t calPressMs_ = 0;
@@ -89,6 +111,9 @@ class App {
   swole::Calibration reference_ = {};
   swole::RepMetrics refReps_[swole::DEFAULT_REF_REPS];
   int refCount_ = 0, setReps_ = 0, setCounts_[3] = {0, 0, 0};
+  int setNum_ = 0;                    // sets finished or running this session
+  bool hasGrade_ = false;             // a rep has been graded in the current set
+  swole::Grade lastGrade_ = swole::Grade::Bad;
   bool needStart_ = false;
   uint32_t appStartUs_ = 0;
   anomaly::AnomalyMonitor monitor_;   // auto-stop on absurd movement (after tare)

@@ -1,6 +1,7 @@
 // The firmware's state machine (buttons, serial commands, stages, calibration, LED),
 // driven with fake button presses, a fake clock and real recordings.
 //   pio test -e native -f test_swole_app -v
+#include <string.h>
 #include <unity.h>
 
 #include <RepScorer.h>
@@ -14,6 +15,10 @@ struct FakeSink : swoleapp::Sink {
   std::vector<std::string> lines;
   int saves = 0, erases = 0;
   imucal::AccelCal saved;
+  std::vector<std::string> rows;   // data lines streamed to a listening PC
+  bool listening = false;
+  void data(const char* text) override { rows.push_back(text); }
+  bool wantsData() const override { return listening; }
   void line(const char* text) override { lines.push_back(text); }
   void saveCal(const imucal::AccelCal& c) override { saves++; saved = c; }
   void eraseCal() override { erases++; }
@@ -82,37 +87,71 @@ static void faces(const float ts[3]) {
   }
 }
 
+// A short press of the start button: released within 1 s.
+static void startPress(uint32_t t = ms()) {
+  app.startButton(true, t);
+  app.startButton(false, t + 150);
+}
+
 void setUp() {}
 void tearDown() {}
 
-void test_main_press_from_idle_starts_tare() {
+void test_start_press_from_idle_starts_tare() {
   startFresh();
   TEST_ASSERT_EQUAL(State::Idle, app.state());
-  app.mainButton(ms());
+  app.startButton(true, ms());
+  TEST_ASSERT_EQUAL(State::Idle, app.state());    // fires on release: a calibration hold never starts it
+  app.startButton(false, ms() + 150);
   TEST_ASSERT_EQUAL(State::Tare, app.state());
   TEST_ASSERT_TRUE(sink.has("# APP START"));
 }
 
+void test_start_release_after_1s_does_nothing() {
+  startFresh();
+  app.startButton(true, ms());
+  app.tick(ms() + 1500);
+  app.startButton(false, ms() + 1500);
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  TEST_ASSERT_FALSE(sink.has("# APP START"));
+}
+
 void test_three_still_seconds_finish_tare() {
   startFresh();
-  app.mainButton(ms());
+  startPress();
   still(2.5f);
   TEST_ASSERT_EQUAL(State::Tare, app.state());
   still(0.7f);
   TEST_ASSERT_EQUAL(State::Reference, app.state());
 }
 
-void test_main_press_in_tare_or_reference_cancels() {
+void test_start_press_in_tare_or_reference_cancels() {
   startFresh();
-  app.mainButton(ms());
-  app.mainButton(ms());
+  startPress();
+  startPress(ms() + 1000);
   TEST_ASSERT_EQUAL(State::Idle, app.state());
   TEST_ASSERT_TRUE(sink.has("# APP END (cancelled)"));
-  app.mainButton(ms());
+  startPress(ms() + 2000);
   still(3.2f);
   TEST_ASSERT_EQUAL(State::Reference, app.state());
-  app.mainButton(ms());
+  startPress();
   TEST_ASSERT_EQUAL(State::Idle, app.state());
+}
+
+// The set button only starts and finishes sets: elsewhere it explains and changes nothing.
+void test_set_press_outside_a_set_only_hints() {
+  const State states[] = {State::Idle, State::Tare, State::Reference};
+  for (State s : states) {
+    startFresh();
+    if (s != State::Idle) startPress();
+    if (s == State::Reference) still(3.2f);
+    TEST_ASSERT_EQUAL(s, app.state());
+    const size_t before = sink.lines.size();
+    app.setButton(ms());
+    TEST_ASSERT_EQUAL(s, app.state());
+    TEST_ASSERT_EQUAL(before + 1, sink.lines.size());
+    TEST_ASSERT_TRUE(sink.lines.back().rfind("# press the start button", 0) == 0 ||
+                     sink.lines.back().rfind("# finish the reference reps", 0) == 0);
+  }
 }
 
 // Grade token of "# REP n  GRADE ..."
@@ -131,7 +170,7 @@ void test_replay_matches_tracker_grades() {
   bool started = false, pressed = false;
   for (auto& x : s) {
     nowUs = 1000000 + (uint32_t)(x.t * 1e6f);
-    if (!started && x.t >= tare) { app.mainButton(ms()); started = true; }
+    if (!started && x.t >= tare) { startPress(); started = true; }
     app.sample(nowUs, x.raw, x.g);
     if (!pressed && app.state() == State::Waiting) {
       const uint32_t base = (ms() / 1500 + 1) * 1500;     // double blink every 1.5 s
@@ -139,7 +178,7 @@ void test_replay_matches_tracker_grades() {
       TEST_ASSERT_FALSE(app.ledOn(base + 150));
       TEST_ASSERT_TRUE(app.ledOn(base + 300));
       TEST_ASSERT_FALSE(app.ledOn(base + 800));
-      app.mainButton(ms());
+      app.setButton(ms());
       pressed = true;
       TEST_ASSERT_EQUAL(State::Set, app.state());
       TEST_ASSERT_FALSE(app.ledOn(ms() + 10));             // set: dark between grades
@@ -200,14 +239,14 @@ void test_led_patterns() {
   startFresh();
   TEST_ASSERT_TRUE(app.ledOn(4000 + 100));      // idle heartbeat: 150 ms every 2 s
   TEST_ASSERT_FALSE(app.ledOn(4000 + 500));
-  app.mainButton(ms());                         // tare: fast blink
+  startPress();                                 // tare: fast blink
   TEST_ASSERT_TRUE(app.ledOn(4000 + 50));
   TEST_ASSERT_FALSE(app.ledOn(4000 + 150));
   still(3.2f);                                  // reference: solid
   TEST_ASSERT_EQUAL(State::Reference, app.state());
   TEST_ASSERT_TRUE(app.ledOn(4000 + 150));
   TEST_ASSERT_TRUE(app.ledOn(4000 + 1700));
-  app.mainButton(ms());
+  startPress();                                 // cancel
   app.command('r', ms());                       // recording: solid
   TEST_ASSERT_TRUE(app.ledOn(4000 + 500));
   app.command('c', ms());                       // calibrating: 250 ms toggle
@@ -227,11 +266,11 @@ static bool replayTo(State target) {
   bool started = false;
   for (auto& x : s) {
     nowUs = 1000000 + (uint32_t)(x.t * 1e6f);
-    if (!started && x.t >= tare) { app.mainButton(ms()); started = true; }
+    if (!started && x.t >= tare) { startPress(); started = true; }
     app.sample(nowUs, x.raw, x.g);
     if (app.state() == State::Waiting) {
       if (target == State::Waiting) return true;
-      app.mainButton(ms());
+      app.setButton(ms());
     }
   }
   nowUs += 5000;
@@ -241,8 +280,8 @@ static bool replayTo(State target) {
 static void reach(State s) {
   switch (s) {
     case State::Idle: startFresh(); break;
-    case State::Tare: startFresh(); app.mainButton(ms()); break;
-    case State::Reference: startFresh(); app.mainButton(ms()); still(3.2f); break;
+    case State::Tare: startFresh(); startPress(); break;
+    case State::Reference: startFresh(); startPress(); still(3.2f); break;
     case State::Waiting:
     case State::Set: if (!replayTo(s)) TEST_IGNORE_MESSAGE("recording not found"); break;
     case State::Recording: startFresh(); app.command('r', ms()); break;
@@ -262,9 +301,9 @@ void test_short_hold_does_nothing_anywhere() {
     reach(s);
     const size_t before = sink.lines.size();
     const uint32_t t0 = ms();
-    app.calButton(true, t0);
+    app.startButton(true, t0);
     for (uint32_t dt = 0; dt <= 4900; dt += 100) app.tick(t0 + dt);
-    app.calButton(false, t0 + 4900);
+    app.startButton(false, t0 + 4900);
     app.tick(t0 + 6000);
     TEST_ASSERT_EQUAL_MESSAGE(s, app.state(), stateName(s));
     TEST_ASSERT_EQUAL_MESSAGE(before, sink.lines.size(), stateName(s));
@@ -273,7 +312,7 @@ void test_short_hold_does_nothing_anywhere() {
 
 // holds the calibration button until 5 s, checking it fires while still held
 static void hold5(uint32_t t0) {
-  app.calButton(true, t0);
+  app.startButton(true, t0);
   app.tick(t0 + 4999);
   TEST_ASSERT_NOT_EQUAL(State::CalWaiting, app.state());
   app.tick(t0 + 5000);
@@ -288,7 +327,7 @@ void test_hold_from_each_state_enters_cal_waiting() {
     TEST_ASSERT_EQUAL_MESSAGE(State::CalWaiting, app.state(), stateName(s));
     TEST_ASSERT_TRUE(sink.has("# CAL READY"));
     if (s != State::Idle) TEST_ASSERT_TRUE_MESSAGE(sink.has("# APP END (calibration)"), stateName(s));
-    app.calButton(false, t0 + 5300);              // letting go starts nothing
+    app.startButton(false, t0 + 5300);              // letting go starts nothing
     app.tick(t0 + 6000);
     TEST_ASSERT_EQUAL(State::CalWaiting, app.state());
     TEST_ASSERT_FALSE(app.sampling());
@@ -328,8 +367,8 @@ void test_hold_while_calibrating_is_ignored() {
 void test_cal_waiting_main_press_cancels() {
   startFresh();
   hold5(ms());
-  app.calButton(false, ms() + 5100);
-  app.mainButton(ms() + 6000);
+  app.startButton(false, ms() + 5100);
+  app.setButton(ms() + 6000);
   TEST_ASSERT_EQUAL(State::Idle, app.state());
   TEST_ASSERT_TRUE(sink.has("# CAL ABORTED"));
   hold5(ms() + 7000);                             // serial 'x' cancels too
@@ -341,11 +380,11 @@ void test_cal_waiting_main_press_cancels() {
 void test_main_press_while_calibrating_aborts() {
   startFresh();
   hold5(ms());
-  app.calButton(false, ms() + 5100);
-  app.calButton(true, ms() + 6000);
+  app.startButton(false, ms() + 5100);
+  app.startButton(true, ms() + 6000);
   TEST_ASSERT_EQUAL(State::Calibrating, app.state());
   still(1.5f);
-  app.mainButton(ms());
+  app.setButton(ms());
   TEST_ASSERT_EQUAL(State::Idle, app.state());
   TEST_ASSERT_TRUE(sink.has("# CAL ABORTED"));
   TEST_ASSERT_EQUAL_INT(0, sink.saves);
@@ -354,11 +393,11 @@ void test_main_press_while_calibrating_aborts() {
 void test_button_calibration_saves_and_returns_to_idle() {
   startFresh();
   hold5(ms());
-  app.calButton(false, ms() + 5100);
-  app.calButton(true, ms() + 6000);               // the start press
+  app.startButton(false, ms() + 5100);
+  app.startButton(true, ms() + 6000);               // the start press
   TEST_ASSERT_EQUAL(State::Calibrating, app.state());
   TEST_ASSERT_TRUE(sink.has("# CAL START"));
-  app.calButton(false, ms() + 6200);
+  app.startButton(false, ms() + 6200);
   faces(TS_OK);
   TEST_ASSERT_EQUAL_INT(1, sink.saves);
   TEST_ASSERT_EQUAL(State::Idle, app.state());
@@ -373,9 +412,9 @@ void test_rejected_fit_keeps_old_calibration() {
   old.b[0] = 0.1f; old.b[1] = 0.2f; old.b[2] = 0.3f;
   startFresh(old);
   hold5(ms());
-  app.calButton(false, ms() + 5100);
-  app.calButton(true, ms() + 6000);
-  app.calButton(false, ms() + 6200);
+  app.startButton(false, ms() + 5100);
+  app.startButton(true, ms() + 6000);
+  app.startButton(false, ms() + 6200);
   const float tsBad[3] = {2.0f, 2.0f, 2.0f};
   faces(tsBad);
   TEST_ASSERT_TRUE(sink.has("# CAL REJECTED"));
@@ -390,9 +429,9 @@ void test_rejected_fit_keeps_old_calibration() {
 void test_hold_spanning_a_state_change_still_fires() {
   reach(State::Set);
   const uint32_t t0 = ms();
-  app.calButton(true, t0);
-  app.mainButton(t0 + 2000);                      // set ends while the hold goes on
-  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  app.startButton(true, t0);
+  app.setButton(t0 + 2000);                      // set ends while the hold goes on
+  TEST_ASSERT_EQUAL(State::Waiting, app.state());
   app.tick(t0 + 5000);
   TEST_ASSERT_EQUAL(State::CalWaiting, app.state());
 }
@@ -400,7 +439,7 @@ void test_hold_spanning_a_state_change_still_fires() {
 void test_hold_survives_millis_wraparound() {
   startFresh();
   const uint32_t t0 = 0xFFFFF000u;
-  app.calButton(true, t0);
+  app.startButton(true, t0);
   app.tick(t0 + 4999u);
   TEST_ASSERT_EQUAL(State::Idle, app.state());
   app.tick(t0 + 5000u);                           // wraps past 0
@@ -410,12 +449,43 @@ void test_hold_survives_millis_wraparound() {
 void test_serial_c_in_cal_waiting_starts_capture() {
   startFresh();
   hold5(ms());
-  app.calButton(false, ms() + 5100);
+  app.startButton(false, ms() + 5100);
   app.command('r', ms() + 5500);
   TEST_ASSERT_EQUAL(State::CalWaiting, app.state());
   TEST_ASSERT_TRUE(sink.has("# busy"));
   app.command('c', ms() + 6000);
   TEST_ASSERT_EQUAL(State::Calibrating, app.state());
+}
+
+// ---- sets: the set button starts and finishes them; the start button ends the session ----
+
+void test_finishing_a_set_waits_for_the_next() {
+  reach(State::Set);
+  app.setButton(ms());
+  TEST_ASSERT_EQUAL(State::Waiting, app.state());
+  TEST_ASSERT_TRUE(sink.has("# APP SUMMARY"));
+  TEST_ASSERT_TRUE(sink.indexOf("# APP SUMMARY") < sink.indexOf("# APP SET DONE"));
+  TEST_ASSERT_FALSE(sink.has("# APP END"));
+  const int sets = sink.count("# APP SET: go!");
+  app.setButton(ms() + 1000);                     // same reference, next set
+  TEST_ASSERT_EQUAL(State::Set, app.state());
+  TEST_ASSERT_EQUAL_INT(sets + 1, sink.count("# APP SET: go!"));
+}
+
+void test_start_press_while_waiting_ends_the_session() {
+  reach(State::Waiting);
+  startPress();
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  TEST_ASSERT_TRUE(sink.has("# APP END (session ended)"));
+}
+
+void test_start_press_mid_set_is_ignored() {
+  reach(State::Set);
+  const size_t before = sink.lines.size();
+  startPress();
+  TEST_ASSERT_EQUAL(State::Set, app.state());
+  TEST_ASSERT_EQUAL(before + 1, sink.lines.size());
+  TEST_ASSERT_TRUE(sink.lines.back().rfind("# finish the set with the set button", 0) == 0);
 }
 
 // ---- auto-stop ---------------------------------------------------------------------
@@ -480,9 +550,9 @@ void test_real_set_does_not_auto_stop() {
 void test_calibration_never_auto_stops() {
   startFresh();
   hold5(ms());
-  app.calButton(false, ms() + 5100);
-  app.calButton(true, ms() + 6000);
-  app.calButton(false, ms() + 6200);
+  app.startButton(false, ms() + 5100);
+  app.startButton(true, ms() + 6000);
+  app.startButton(false, ms() + 6200);
   faces(TS_OK);
   TEST_ASSERT_FALSE(sink.has("# APP AUTO-STOP"));
   TEST_ASSERT_EQUAL_INT(1, sink.saves);
@@ -512,11 +582,118 @@ void test_auto_stop_led() {
   TEST_ASSERT_TRUE(app.ledOn(h));
 }
 
+// ---- screen: 128x64 OLED, so only what you need right now ----------------------------
+
+static swoleapp::Screen shown() {
+  swoleapp::Screen sc;
+  app.screen(sc);
+  // must fit: title 10 chars (size 2), big 5 chars (size 4), hint 21 chars (size 1)
+  TEST_ASSERT_TRUE(strlen(sc.title) <= 10);
+  TEST_ASSERT_TRUE(strlen(sc.big) <= 5);
+  TEST_ASSERT_TRUE(strlen(sc.hint) <= 21);
+  return sc;
+}
+
+void test_screen_walks_through_a_session() {
+  startFresh();
+  swoleapp::Screen sc = shown();
+  TEST_ASSERT_EQUAL_STRING("press START", sc.hint);
+  startPress();
+  sc = shown();
+  TEST_ASSERT_EQUAL_STRING("HOLD STILL", sc.title);
+  still(3.2f);
+  sc = shown();
+  TEST_ASSERT_EQUAL_STRING("REF REPS", sc.title);
+  TEST_ASSERT_EQUAL_STRING("0/5", sc.big);
+}
+
+void test_screen_during_and_after_a_set() {
+  reach(State::Waiting);
+  swoleapp::Screen sc = shown();
+  TEST_ASSERT_EQUAL_STRING("READY", sc.title);
+  TEST_ASSERT_EQUAL_STRING("press SET", sc.hint);
+  reach(State::Set);                                // replay: graded reps so far
+  sc = shown();
+  const int reps = sink.count("# REP ");
+  TEST_ASSERT_TRUE(reps > 0);
+  char want[8];
+  snprintf(want, sizeof want, "%d", reps);
+  TEST_ASSERT_EQUAL_STRING(want, sc.big);           // rep count, big
+  std::string last;
+  for (auto& l : sink.lines) if (l.rfind("# REP ", 0) == 0) last = repGrade(l);
+  TEST_ASSERT_EQUAL_STRING(last.c_str(), sc.title); // last grade on top
+  app.setButton(ms());
+  sc = shown();
+  TEST_ASSERT_EQUAL_STRING("SET DONE", sc.title);
+  TEST_ASSERT_EQUAL_STRING(want, sc.big);           // the finished set's reps stay up
+  TEST_ASSERT_TRUE(strncmp(sc.hint, "G", 1) == 0);  // "G5 D2 B1 ..." summary
+}
+
+void test_screen_calibration_and_auto_stop() {
+  startFresh();
+  app.command('c', ms());
+  swoleapp::Screen sc = shown();
+  TEST_ASSERT_EQUAL_STRING("CALIBRATE", sc.title);
+  TEST_ASSERT_EQUAL_STRING("0/6", sc.big);
+  reach(State::Set);
+  drop();
+  sc = shown();
+  TEST_ASSERT_EQUAL_STRING("STOPPED", sc.title);
+  startPress();                                     // the next session clears it
+  sc = shown();
+  TEST_ASSERT_EQUAL_STRING("HOLD STILL", sc.title);
+}
+
+// ---- streaming a session to a PC (tools/wifi_logger.py) -------------------------------
+
+void test_session_streams_data_only_when_a_pc_listens() {
+  startFresh();
+  startPress();
+  still(1.0f);
+  TEST_ASSERT_EQUAL_INT(0, (int)sink.rows.size());  // nobody listening: no formatting cost
+  startFresh();
+  sink.listening = true;
+  startPress();
+  still(1.0f);
+  TEST_ASSERT_EQUAL_INT(200, (int)sink.rows.size());
+  TEST_ASSERT_TRUE(sink.rows[0].rfind("D,", 0) == 0);
+  // raw accel through the board's own calibration, like the 'r' recording mode (none saved
+  // here, so the raw values): the analyzer applies tools/imu_cal.json on top
+  unsigned long t;
+  float ax, ay, az, gx, gy, gz;
+  TEST_ASSERT_EQUAL_INT(7, sscanf(sink.rows[0].c_str(), "D,%lu,%f,%f,%f,%f,%f,%f", &t, &ax, &ay, &az, &gx, &gy, &gz));
+  TEST_ASSERT_FLOAT_WITHIN(0.05f, 9.81f, az);
+}
+
+void test_session_header_marks_tare_and_auto_stop() {
+  startFresh();
+  sink.listening = true;
+  startPress();
+  TEST_ASSERT_TRUE(sink.indexOf("# APP START") < sink.indexOf("# acc_cal"));   // calibration in the header
+  still(3.2f);
+  TEST_ASSERT_EQUAL(State::Reference, app.state());
+  const int i = sink.indexOf("# tare_start_s=");
+  TEST_ASSERT_TRUE(i >= 0);
+  float ts = -1;
+  sscanf(sink.lines[i].c_str(), "# tare_start_s=%f", &ts);
+  TEST_ASSERT_FLOAT_WITHIN(0.1f, 0.0f, ts);         // still from the first sample on
+  drop();
+  TEST_ASSERT_EQUAL(State::Idle, app.state());
+  TEST_ASSERT_TRUE(sink.has("# auto_stop_s="));
+  TEST_ASSERT_TRUE(sink.has("# auto_stop_reason=free fall"));
+  TEST_ASSERT_TRUE(sink.indexOf("# auto_stop_s=") < sink.indexOf("# APP END"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
-  RUN_TEST(test_main_press_from_idle_starts_tare);
+  RUN_TEST(test_start_press_from_idle_starts_tare);
+  RUN_TEST(test_start_release_after_1s_does_nothing);
   RUN_TEST(test_three_still_seconds_finish_tare);
-  RUN_TEST(test_main_press_in_tare_or_reference_cancels);
+  RUN_TEST(test_start_press_in_tare_or_reference_cancels);
+  RUN_TEST(test_set_press_outside_a_set_only_hints);
+  RUN_TEST(test_finishing_a_set_waits_for_the_next);
+  RUN_TEST(test_start_press_while_waiting_ends_the_session);
+  RUN_TEST(test_start_press_mid_set_is_ignored);
   RUN_TEST(test_replay_matches_tracker_grades);
   RUN_TEST(test_record_streams_D_lines);
   RUN_TEST(test_serial_c_calibrates_and_returns_to_idle);
@@ -539,5 +716,10 @@ int main(int, char**) {
   RUN_TEST(test_calibration_never_auto_stops);
   RUN_TEST(test_recording_never_auto_stops);
   RUN_TEST(test_auto_stop_led);
+  RUN_TEST(test_screen_walks_through_a_session);
+  RUN_TEST(test_screen_during_and_after_a_set);
+  RUN_TEST(test_screen_calibration_and_auto_stop);
+  RUN_TEST(test_session_streams_data_only_when_a_pc_listens);
+  RUN_TEST(test_session_header_marks_tare_and_auto_stop);
   return UNITY_END();
 }

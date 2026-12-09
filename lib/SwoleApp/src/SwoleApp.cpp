@@ -20,6 +20,8 @@ void App::begin(Sink& sink, const imucal::AccelCal& saved) {
   blinkCount_ = 0;
   needStart_ = false;
   calDown_ = calHoldFired_ = false;
+  autoStopLed_ = false;
+  setNum_ = 0;
 }
 
 void App::say(const char* fmt, ...) {
@@ -71,7 +73,9 @@ void App::command(char c, uint32_t ms) {
   }
 }
 
-void App::mainButton(uint32_t ms) {
+// The set button starts a set and finishes it (summary, then ready for the next set with
+// the same reference). It also cancels calibration. Anywhere else it only explains.
+void App::setButton(uint32_t ms) {
   ms_ = ms;
   switch (state_) {
     case State::Recording:
@@ -81,29 +85,53 @@ void App::mainButton(uint32_t ms) {
     case State::Calibrating:
       endCalibration("# CAL ABORTED");
       break;
-    case State::Idle:
-      say("# APP START");
-      needStart_ = true;
-      enterApp(State::Tare);
-      break;
+    case State::Idle: say("# press the start button to begin (tare + reference reps)"); break;
     case State::Tare:
-    case State::Reference: endApp("cancelled"); break;
+    case State::Reference: say("# finish the reference reps first (the start button cancels)"); break;
     case State::Waiting: enterApp(State::Set); break;
-    case State::Set: endApp("set finished"); break;
+    case State::Set:
+      printSummary();
+      say("# APP SET DONE");
+      enterApp(State::Waiting);
+      break;
   }
 }
 
-// The calibration button: a 5 s hold enters calibration mode from any state; a press
+// The start button. A short press (released within 1 s) starts the session, cancels it
+// during tare/reference, or ends it while waiting; mid-set it is ignored so a bump can't
+// lose the set. A 5 s hold enters calibration mode from any state (see tick()); a press
 // while calibration is waiting starts the capture.
-void App::calButton(bool down, uint32_t ms) {
+void App::startButton(bool down, uint32_t ms) {
   ms_ = ms;
   calDown_ = down;
-  if (!down) return;
+  if (!down) {
+    if (!calHoldFired_ && ms - calPressMs_ < START_PRESS_MS) startPress();
+    calHoldFired_ = true;          // one press, one action
+    return;
+  }
   calPressMs_ = ms;
   calHoldFired_ = false;
   if (state_ == State::CalWaiting) {
     calHoldFired_ = true;          // this press starts the capture; holding it on does nothing more
     startCalibration();
+  }
+}
+
+void App::startPress() {
+  switch (state_) {
+    case State::Idle:
+      say("# APP START");
+      printCal();                      // header for a recording PC: which calibration the data has
+      needStart_ = true;
+      enterApp(State::Tare);
+      break;
+    case State::Tare:
+    case State::Reference: endApp("cancelled"); break;
+    case State::Waiting: endApp("session ended"); break;
+    case State::Set: say("# finish the set with the set button first"); break;
+    case State::Recording: say("# button ignored while recording/calibrating"); break;
+    case State::CalWaiting:
+    case State::Calibrating: break;
   }
 }
 
@@ -122,7 +150,7 @@ void App::tick(uint32_t ms) {
     case State::Idle: break;
   }
   setState(State::CalWaiting);
-  say("# CAL READY: press the calibration button to start, main button to cancel");
+  say("# CAL READY: press the start button to begin, set button to cancel");
 }
 
 void App::sample(uint32_t us, const float rawAcc[3], const float gyr[3]) {
@@ -149,7 +177,7 @@ void App::sample(uint32_t us, const float rawAcc[3], const float gyr[3]) {
 
 void App::startRecording() {
   if (state_ != State::Idle && state_ != State::Recording) {
-    say("# busy - finish calibration ('x') or the app set (button) first");
+    say("# busy - finish calibration ('x') or end the session (start button) first");
     return;
   }
   setState(State::Recording);
@@ -170,7 +198,7 @@ void App::stopRecording() {
 void App::startCalibration() {
   if (state_ != State::Idle && state_ != State::Recording && state_ != State::Calibrating &&
       state_ != State::CalWaiting) {
-    say("# busy with the app set - press the button to end it first");
+    say("# busy with a session - end it with the start button first");
     return;
   }
   if (state_ == State::Recording) stopRecording();
@@ -237,25 +265,32 @@ void App::enterApp(State s) {
   setState(s);
   if (s == State::Tare) {
     tare_.reset();
+    setNum_ = 0;
     say("# APP TARE: hold the weight still for 3 s...");
   } else if (s == State::Reference) {
     refCount_ = 0;
     say("# APP REFERENCE: give 5 solid, controlled reps (full range, controlled negative)");
   } else if (s == State::Waiting) {
-    say("# APP READY: reference %.1f in, negative %.2f s - press the button to start the set",
+    say("# APP READY: reference %.1f in, negative %.2f s - press the set button to start a set",
         reference_.romM / swole::M_PER_IN, reference_.negS);
   } else {
     setReps_ = 0;
     setCounts_[0] = setCounts_[1] = setCounts_[2] = 0;
-    say("# APP SET: go! (press the button when done)");
+    setNum_++;
+    hasGrade_ = false;
+    say("# APP SET: go! (press the set button when done)");
   }
 }
 
-void App::endApp(const char* why, const char* note) {
+void App::printSummary() {
   if (state_ == State::Set && setReps_ > 0)
     say("# APP SUMMARY: %d reps - %d good, %d decent, %d bad", setReps_,
         setCounts_[(int)swole::Grade::Good], setCounts_[(int)swole::Grade::Decent],
         setCounts_[(int)swole::Grade::Bad]);
+}
+
+void App::endApp(const char* why, const char* note) {
+  printSummary();
   if (note) say("%s", note);
   say("# APP END (%s)", why);
   setState(State::Idle);
@@ -266,9 +301,17 @@ void App::appStep(uint32_t us, const float raw[3], const float g[3]) {
   float a[3];
   calibrated(raw, a);
   const float t = (us - appStartUs_) * 1e-6f;
+  if (sink_->wantsData()) {           // same columns as the 'r' recording mode
+    float ac[3];
+    accelCal_.apply(raw, ac);
+    snprintf(buf_, sizeof buf_, "D,%lu,%.4f,%.4f,%.4f,%.5f,%.5f,%.5f", (unsigned long)us, ac[0], ac[1], ac[2],
+             g[0], g[1], g[2]);
+    sink_->data(buf_);
+  }
   if (state_ == State::Tare) {
     if (tare_.update(t, a, g)) say("# APP moved - hold still, restarting the count...");
     if (tare_.done()) {
+      say("# tare_start_s=%.3f", t - tare_.elapsed(t));   // where the analyzer finds the still hold
       float grav[3], bias[3];
       tare_.gravity(grav);
       tare_.gyroBias(bias);
@@ -287,6 +330,8 @@ void App::appStep(uint32_t us, const float raw[3], const float g[3]) {
 void App::autoStop() {
   char note[160];
   snprintf(note, sizeof note, "# APP AUTO-STOP: %s", monitor_.reason());
+  say("# auto_stop_s=%.3f", monitor_.onsetT());           // the analyzer ignores everything after
+  say("# auto_stop_reason=%s", monitor_.reason());
   endApp("auto-stop", note);
   autoStopLed_ = true;
   autoStopMs_ = ms_;
@@ -311,12 +356,71 @@ void App::onRep(const reptrack::Rep& r) {
     const swole::RepScore s = swole::scoreRep(m, reference_);
     setReps_++;
     setCounts_[(int)s.grade]++;
+    lastGrade_ = s.grade;
+    hasGrade_ = true;
     showGrade(s.grade);
     say("# REP %d  %-6s travel %.1f in (ref %.1f)  negative %.2f s (ref %.2f)", setReps_,
         swole::gradeName(s.grade), r.travelM / swole::M_PER_IN, reference_.romM / swole::M_PER_IN, r.negS,
         reference_.negS);
   }
   // reps while Waiting (between reference and set) are tracked but not graded
+}
+
+// ---- screen ---------------------------------------------------------------------------
+
+void App::screen(Screen& sc) const {
+  sc = Screen();
+#define PUT(field, ...) snprintf(sc.field, sizeof sc.field, __VA_ARGS__)
+  switch (state_) {
+    case State::Idle:
+      if (autoStopLed_) {                                   // until the next action
+        PUT(title, "STOPPED");
+        PUT(hint, "%.21s", monitor_.reason());              // cut to the 21-char line
+      } else {
+        PUT(title, "IDLE");
+        PUT(hint, "press START");
+      }
+      break;
+    case State::Recording:
+      PUT(title, "RECORDING");
+      PUT(hint, "PC logging");
+      break;
+    case State::Tare:
+      PUT(title, "HOLD STILL");
+      PUT(hint, "3 s, then ref reps");
+      break;
+    case State::Reference:
+      PUT(title, "REF REPS");
+      PUT(big, "%d/%d", refCount_, swole::DEFAULT_REF_REPS);
+      PUT(hint, "solid, controlled");
+      break;
+    case State::Waiting:
+      if (setNum_ == 0) {
+        PUT(title, "READY");
+        PUT(hint, "press SET");
+      } else {                                              // the finished set stays up
+        PUT(title, "SET DONE");
+        PUT(big, "%d", setReps_);
+        PUT(hint, "G%d D%d B%d  SET=next", setCounts_[(int)swole::Grade::Good],
+            setCounts_[(int)swole::Grade::Decent], setCounts_[(int)swole::Grade::Bad]);
+      }
+      break;
+    case State::Set:
+      PUT(title, "%s", hasGrade_ ? swole::gradeName(lastGrade_) : "GO!");
+      PUT(big, "%d", setReps_);
+      PUT(hint, "SET to finish");
+      break;
+    case State::CalWaiting:
+      PUT(title, "CALIBRATE");
+      PUT(hint, "press START");
+      break;
+    case State::Calibrating:
+      PUT(title, "CALIBRATE");
+      PUT(big, "%d/%d", calFaces_.count(), imucal::NUM_FACES);
+      PUT(hint, "rest on each side");
+      break;
+  }
+#undef PUT
 }
 
 // ---- LED ------------------------------------------------------------------------------

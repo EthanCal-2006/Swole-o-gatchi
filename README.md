@@ -30,6 +30,7 @@ precision values).
 
 ```
 src/main.cpp                 ESP32 firmware: hardware only (sensor, buttons, LED, flash, serial, Wi-Fi uploads)
+src/oled.cpp                 128x64 OLED driver (what to show: SwoleApp::screen)
 include/secrets.example.h    Wi-Fi settings template -> copy to include/secrets.h (gitignored)
 lib/SwoleApp/                the device's state machine: stages, buttons, calibration, LED
 lib/RepTracker/              on-device height tracking + rep detection
@@ -37,7 +38,8 @@ lib/RepScorer/               C++ grading rules
 lib/AnomalyMonitor/          auto-stop on absurd movement (port of tools/swole/anomaly.py)
 lib/ImuCal/                  6-face accelerometer calibration
 test/                        C++ unit tests        ->  pio test -e native
-tools/logger.py              records the ESP32 stream to data/<label>_NN.csv
+tools/logger.py              records the ESP32 stream to data/<label>_NN.csv (USB)
+tools/wifi_logger.py         saves every button session to data/<label>_NN.csv over Wi-Fi
 tools/analyze.py             height track, rep detection, grades, plot
 tools/swole/                 analysis library (orientation, ZUPT, reps, scorer, synthetic data)
 tools/tests/                 Python tests          ->  python -m pytest tools/tests
@@ -59,44 +61,78 @@ Leave AD0, XDA, XCL and INT unconnected.
 Buttons (4-prong push buttons: use two **diagonal** prongs; GND can be shared with the
 sensor):
 
-| Button      | ESP32         |
-|-------------|---------------|
-| main        | GPIO5 <-> GND  |
-| calibration | GPIO23 <-> GND |
+| Button          | ESP32          | Job |
+|-----------------|----------------|-----|
+| start (white)   | GPIO23 <-> GND | start / end a session; hold 5 s to calibrate |
+| set (red)       | GPIO5 <-> GND  | start / finish a set |
 
-Don't hold the main button while powering up (GPIO5 is a boot strapping pin).
+Don't hold the set button while powering up (GPIO5 is a boot strapping pin).
+
+The on-board **BOOT** button works as the set button too. (Don't hold BOOT while
+powering up or pressing EN: that puts the ESP32 into upload mode instead of starting
+the firmware.)
+
+Screen (optional): 0.96" 128x64 OLED, GME12864-11 / SSD1306, on its own I2C bus so
+redrawing it never stalls the sensor:
+
+| OLED | ESP32 |
+|------|-------|
+| VCC  | 3V3   |
+| GND  | GND   |
+| SCL  | D15   |
+| SDA  | D4    |
+
+It shows only what you need right now: a title, one big number and a hint.
+
+| When | Screen |
+|------|--------|
+| idle | IDLE / press START |
+| tare | HOLD STILL |
+| reference reps | REF REPS, big 2/5 |
+| ready | READY / press SET |
+| set | last grade (GOOD / DECENT / BAD), big rep count, SET to finish |
+| set finished | SET DONE, big rep count, G5 D2 B1 SET=next |
+| calibrating | CALIBRATE, big 3/6 |
+| auto-stop | STOPPED, with the reason |
+| no sensor | NO SENSOR / check IMU wiring |
 
 ## Using the device (no PC needed)
 
 ```
-IDLE ──main──► TARE: hold still 3 s (restarts if you move)
-                ├─ main ─────► cancel → IDLE
-                └─ 3 s still ► REFERENCE: 5 solid, controlled reps
-REFERENCE ──main──► cancel → IDLE
+IDLE ──start──► TARE: hold still 3 s (restarts if you move)
+                 ├─ start ────► cancel → IDLE
+                 └─ 3 s still ► REFERENCE: 5 solid, controlled reps
+REFERENCE ──start──► cancel → IDLE
           ──5 agreeing reps──► WAITING
-WAITING   ──main──► SET: every rep graded live
-SET       ──main──► summary → IDLE
+WAITING   ──set────► SET: every rep graded live
+          ──start──► end the session → IDLE
+SET       ──set────► summary → WAITING (press set again for the next set,
+                                        same reference reps)
 
-Anywhere: hold calibration 5 s ──► CALIBRATION WAITING
-             ├─ calibration press ─► rest the sensor on each of its 6 sides, ~2 s each
-             │                       → saved to flash (or rejected, old one kept) → IDLE
-             └─ main ──────────────► cancel, nothing changed → IDLE
+Anywhere: hold start 5 s ──► CALIBRATION WAITING
+             ├─ start press ─► rest the sensor on each of its 6 sides, ~2 s each
+             │                 → saved to flash (or rejected, old one kept) → IDLE
+             └─ set ─────────► cancel, nothing changed → IDLE
 ```
+
+A start press only counts if you let go within 1 s, and it's ignored during a set, so a
+bump can't throw a set away. The set button does nothing outside WAITING and SET (it
+prints a hint).
 
 | LED                       | Meaning |
 |---------------------------|---------|
-| short blink every 2 s     | idle - press main to start |
+| short blink every 2 s     | idle - press start |
 | fast blink                | tare - hold still |
 | solid                     | reference reps (or serial recording) |
-| double blink              | reference done - press main for the set |
+| double blink              | ready - press set for a set (start ends the session) |
 | dark                      | set running; after each rep: 1 long = GOOD, 2 = DECENT, 3 fast = BAD |
-| triple blink              | calibration waiting - press the calibration button |
+| triple blink              | calibration waiting - press start |
 | 250 ms on/off             | calibrating - rest it on each side |
 | 1 s of rapid blinking     | the set auto-stopped (see below) |
 
 The calibration hold works from any state: a set in progress prints its summary first,
-a serial recording is stopped. Letting go before 5 s does nothing, so bumping the button
-is harmless. Every message (reps, grades, summary) is also printed over USB serial.
+a serial recording is stopped. Letting go between 1 and 5 s does nothing. Every message
+(reps, grades, summary) is also printed over USB serial.
 
 Once tare finishes, the device also **stops the set by itself** on absurd movement:
 the same drop / tumbling / rolled-over rules as the PC logger (see section 3). Reps graded
@@ -149,7 +185,7 @@ python tools/calibrate_imu.py
 Rest the sensor on each of its 6 faces when asked. It saves `tools/imu_cal.json`, and
 `analyze.py` uses it automatically from then on.
 
-The device keeps its own calibration in flash: hold the calibration button 5 s (or send
+The device keeps its own calibration in flash: hold the start button 5 s (or send
 `c` over serial) and rest it on each side. Until one is saved, the firmware uses the
 calibration measured on the original board.
 
@@ -186,6 +222,26 @@ Tips from real recordings:
 * Anything after the last stop (e.g. dropping the dumbbell on the floor) is ignored.
 
 Film the set next to a tape measure the first few times so you can check accuracy.
+
+## 3b. Record button sessions over Wi-Fi (no cable)
+
+With Wi-Fi set up (see "Wireless uploads"), the board can send each button session to
+the PC while you lift. Leave this running:
+
+```
+python tools/wifi_logger.py --host 172.25.221.177 --label curl
+```
+
+Then use the buttons as usual. Every session, from the start press until it ends (start
+press while ready, auto-stop or calibration hold), is saved as `data/curl_NN.csv`, with
+all its sets, and analyzed right away: the grade table prints and the plot is saved next
+to the CSV. Sessions cancelled before the tare finished aren't saved. The host is the IP
+the board prints at startup. Use a normal terminal, not the PlatformIO one (its Python
+lacks numpy).
+
+The board only sends sensor data while a logger is connected. It keeps ~2.5 s of data
+through a Wi-Fi hiccup; anything longer leaves a gap, and the CSV gets a
+`# WARN stream dropped ...` line.
 
 ## 4. Analyze
 

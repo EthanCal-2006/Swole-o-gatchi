@@ -4,18 +4,23 @@
 // storage and USB serial. Every decision lives in lib/SwoleApp (tested on the PC).
 //
 // Buttons (each between its pin and GND, internal pull-ups):
-//   main (GPIO5)         press -> TARE: hold still 3 s (fast blink; restarts if you move)
-//                              -> REFERENCE: 5 solid reps (LED on)
-//                              -> WAITING (double blink)
-//                        press -> WORKING SET: every rep graded live
-//                                 LED: 1 long blink = GOOD, 2 = DECENT, 3 fast = BAD;
-//                                 also printed as "# REP ..."
-//                        press -> set summary, back to idle (slow blink)
-//                        Pressing during tare/reference cancels back to idle.
-//   calibration (GPIO23) hold 5 s, any time -> CALIBRATION WAITING (triple blink)
-//                        press -> rest the sensor on each of its 6 sides, ~2 s each
-//                                 (250 ms blink); saved to flash, back to idle.
-//                        The main button cancels calibration without changing anything.
+//   start (GPIO23, white)  press -> TARE: hold still 3 s (fast blink; restarts if you move)
+//                                -> REFERENCE: 5 solid reps (LED on)
+//                                -> WAITING (double blink)
+//                          press during tare/reference cancels; while waiting, ends the
+//                          session (back to idle, slow blink). Ignored mid-set.
+//                          Only a press released within 1 s counts.
+//                          hold 5 s, any time -> CALIBRATION WAITING (triple blink)
+//                          press -> rest the sensor on each of its 6 sides, ~2 s each
+//                                   (250 ms blink); saved to flash, back to idle.
+//   set (GPIO5, red; or the on-board BOOT button)
+//                          press while waiting -> WORKING SET: every rep graded live
+//                                   LED: 1 long blink = GOOD, 2 = DECENT, 3 fast = BAD;
+//                                   also printed as "# REP ..."
+//                          press -> set summary, back to WAITING for the next set
+//                          Also cancels calibration without changing anything.
+// Screen: 128x64 OLED, SDA = GPIO4, SCL = GPIO15 (own I2C bus; see oled.h). Optional:
+// without it everything works the same.
 // The set stops by itself on absurd movement (dropped, tumbling, rolled over).
 //
 // Serial commands (single characters, for tools/logger.py and tools/calibrate_imu.py):
@@ -33,6 +38,9 @@
 
 #include <SwoleApp.h>
 
+#include "netstream.h"
+#include "oled.h"
+
 // Wi-Fi uploads (OTA) are compiled in only when include/secrets.h exists
 // (copy include/secrets.example.h). Without it the firmware is USB-only.
 #if __has_include("secrets.h")
@@ -49,8 +57,9 @@ namespace {
 constexpr uint8_t PIN_SDA = 21;
 constexpr uint8_t PIN_SCL = 22;
 constexpr uint8_t PIN_LED = 2;          // on-board blue LED on most DevKits
-constexpr uint8_t PIN_BTN = 5;          // main button to GND
-constexpr uint8_t PIN_CAL = 23;         // calibration button to GND
+constexpr uint8_t PIN_SET = 5;          // set button (red) to GND
+constexpr uint8_t PIN_BOOT = 0;         // on-board BOOT button: same as the set button
+constexpr uint8_t PIN_START = 23;       // start/calibration button (white) to GND
 constexpr uint8_t MPU_ADDR = 0x68;      // AD0 unconnected / low
 
 // MPU-6050 registers
@@ -82,6 +91,7 @@ uint8_t whoAmI = 0;
 float lastTempC = NAN;
 uint32_t nextSampleUs = 0;
 bool wasSampling = false;
+uint32_t lastScreenMs = 0;
 Preferences prefs;
 // Holds the tracker's large buffers (~68 KB). On the heap, not in static RAM: with Wi-Fi
 // compiled in, static RAM (dram0_0_seg) overflows by ~20 KB otherwise. Allocated once in
@@ -161,8 +171,14 @@ imucal::AccelCal loadCal() {
   return c;
 }
 
+// Serial, plus a PC recording over Wi-Fi (netstream) when one is connected.
 struct SerialSink : swoleapp::Sink {
-  void line(const char* text) override { Serial.println(text); }
+  void line(const char* text) override {
+    Serial.println(text);
+    netstream::line(text);
+  }
+  void data(const char* text) override { netstream::line(text); }   // Wi-Fi only: serial stays readable
+  bool wantsData() const override { return netstream::connected(); }
   void saveCal(const imucal::AccelCal& c) override {
     prefs.begin("imucal", false);
     prefs.putBytes("acc", &c, sizeof(c));
@@ -212,6 +228,7 @@ void handleWifi() {
   if (!otaStarted) {
     if (WiFi.status() != WL_CONNECTED) return;
     ArduinoOTA.begin();
+    netstream::begin();
     otaStarted = true;
     printWifi();
   }
@@ -262,12 +279,13 @@ struct Button {
   }
   bool down() const { return stable == LOW; }
 };
-Button mainBtn{PIN_BTN}, calBtn{PIN_CAL};
+Button setBtn{PIN_SET}, bootBtn{PIN_BOOT}, startBtn{PIN_START};
 
 void pollButtons() {
   const uint32_t now = millis();
-  if (mainBtn.poll(now) && mainBtn.down()) app->mainButton(now);
-  if (calBtn.poll(now)) app->calButton(calBtn.down(), now);
+  if (setBtn.poll(now) && setBtn.down()) app->setButton(now);
+  if (bootBtn.poll(now) && bootBtn.down()) app->setButton(now);
+  if (startBtn.poll(now)) app->startButton(startBtn.down(), now);
   app->tick(now);
 }
 
@@ -284,8 +302,9 @@ void sampleTick() {
 
 void setup() {
   pinMode(PIN_LED, OUTPUT);
-  mainBtn.begin();
-  calBtn.begin();
+  setBtn.begin();
+  bootBtn.begin();
+  startBtn.begin();
   Serial.begin(921600);
   delay(300);
   Wire.begin(PIN_SDA, PIN_SCL);
@@ -299,15 +318,20 @@ void setup() {
                   (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
     for (int i = 0; i < 20; i++) { digitalWrite(PIN_LED, !digitalRead(PIN_LED)); delay(50); }
   }
+  if (!oled::begin()) Serial.println("# no OLED found (SDA->D4, SCL->D15); continuing without it");
   beginWifi();                // before the IMU loop, so OTA works even with no sensor wired
   while (!initImu()) {
     handleWifi();
+    swoleapp::Screen sc;
+    snprintf(sc.title, sizeof sc.title, "NO SENSOR");
+    snprintf(sc.hint, sizeof sc.hint, "check IMU wiring");
+    oled::show(sc);
     Serial.println("# ERROR: no IMU found at 0x68. Check VCC->3V3, GND, SDA->D21, SCL->D22 and solder joints. Retrying...");
     for (int i = 0; i < 6; i++) { digitalWrite(PIN_LED, !digitalRead(PIN_LED)); delay(250); }
   }
   app->begin(sink, loadCal());
   printInfo();
-  Serial.println("# READY (press the button to start a set; hold the calibration button 5 s to calibrate)");
+  Serial.println("# READY (press the start button to begin; hold it 5 s to calibrate)");
 }
 
 void loop() {
@@ -315,6 +339,12 @@ void loop() {
   handleSerial();
   pollButtons();
   digitalWrite(PIN_LED, app->ledOn(millis()));
+  if (millis() - lastScreenMs >= 100) {          // 10 Hz check; oled only redraws on change
+    lastScreenMs = millis();
+    swoleapp::Screen sc;
+    app->screen(sc);
+    oled::show(sc);
+  }
   const bool sampling = app->sampling();
   if (!sampling) { wasSampling = false; return; }
   if (!wasSampling) { wasSampling = true; nextSampleUs = micros(); }   // start on time, no burst
