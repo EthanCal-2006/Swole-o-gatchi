@@ -8,6 +8,6 @@
 // (see README, "Wireless uploads").
 #pragma once
 
-#define WIFI_SSID     "LOPES"   // 2.4 GHz only: the ESP32 can't see 5 GHz networks
-#define WIFI_PASSWORD ""
-#define OTA_PASSWORD  "uploadpassword"  // also set SWOLE_OTA_PASSWORD on the PC
+#define WIFI_SSID     "your-network-name"   // 2.4 GHz only: the ESP32 can't see 5 GHz networks
+#define WIFI_PASSWORD "your-wifi-password"
+#define OTA_PASSWORD  "pick-an-upload-password"  // also set SWOLE_OTA_PASSWORD on the PC
