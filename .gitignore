@@ -9,3 +9,4 @@ __pycache__/
 data/*.png
 .main.cpp.template-bak
 logs/
+include/secrets.h

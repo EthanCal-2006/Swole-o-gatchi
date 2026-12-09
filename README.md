@@ -29,7 +29,8 @@ precision values).
 ## Project layout
 
 ```
-src/main.cpp                 ESP32 firmware: hardware only (sensor, buttons, LED, flash, serial)
+src/main.cpp                 ESP32 firmware: hardware only (sensor, buttons, LED, flash, serial, Wi-Fi uploads)
+include/secrets.example.h    Wi-Fi settings template -> copy to include/secrets.h (gitignored)
 lib/SwoleApp/                the device's state machine: stages, buttons, calibration, LED
 lib/RepTracker/              on-device height tracking + rep detection
 lib/RepScorer/               C++ grading rules
@@ -107,6 +108,27 @@ In VS Code: PlatformIO **Upload** (-> arrow in the bottom bar). Then open the se
 monitor (plug icon). You should see `# chip WHO_AM_I=0x68 (MPU-6050)` and `# READY`.
 Type `r` to stream data, `s` to stop. Lying flat, `az` should read about 9.8.
 **Close the serial monitor** before using the logger.
+
+### Wireless uploads (optional)
+
+The first upload must be over USB (the ESP32 can't be flashed wirelessly from scratch).
+To upload over Wi-Fi after that:
+
+1. Copy `include/secrets.example.h` to `include/secrets.h` and fill in your Wi-Fi name,
+   password (2.4 GHz network) and an upload password. `secrets.h` is gitignored.
+2. Upload once over USB. The serial monitor then shows
+   `# WIFI connected, ip=...`.
+3. From then on, with the board powered anywhere on the same network:
+   ```
+   $env:SWOLE_OTA_PASSWORD = "your-upload-password"     # PowerShell; once per terminal
+   pio run -e ota -t upload
+   ```
+   If `swole-o-gatchi.local` isn't found, add `--upload-port <ip from step 2>`.
+   Windows may ask to allow Python through the firewall the first time: allow it on
+   private networks, or the upload stalls at "Waiting for device".
+
+An upload stops whatever the device was doing, and it restarts when done. Without
+`secrets.h` the firmware is USB-only, as before.
 
 ## 2. Install the Python tools (once)
 

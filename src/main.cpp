@@ -29,8 +29,20 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <Wire.h>
+#include <new>
 
 #include <SwoleApp.h>
+
+// Wi-Fi uploads (OTA) are compiled in only when include/secrets.h exists
+// (copy include/secrets.example.h). Without it the firmware is USB-only.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#include <ArduinoOTA.h>
+#include <WiFi.h>
+#define SWOLE_OTA 1
+#else
+#define SWOLE_OTA 0
+#endif
 
 namespace {
 
@@ -71,7 +83,12 @@ float lastTempC = NAN;
 uint32_t nextSampleUs = 0;
 bool wasSampling = false;
 Preferences prefs;
-swoleapp::App app;              // holds the tracker's large buffers: static memory
+// Holds the tracker's large buffers (~68 KB). On the heap, not in static RAM: with Wi-Fi
+// compiled in, static RAM (dram0_0_seg) overflows by ~20 KB otherwise. Allocated once in
+// setup() and never freed. NOT as a global initializer: global constructors run before
+// the ESP32 hands its biggest RAM region to the heap, so `new` fails there and the
+// board crash-loops (seen Dec 2026).
+swoleapp::App* app = nullptr;
 
 bool writeReg(uint8_t reg, uint8_t value) {
   Wire.beginTransmission(MPU_ADDR);
@@ -160,19 +177,68 @@ struct SerialSink : swoleapp::Sink {
 };
 SerialSink sink;
 
+// ---- Wi-Fi uploads (OTA) --------------------------------------------------------------
+// Connecting never blocks: WiFi.begin() returns at once, and the OTA listener starts the
+// first time loop() sees a connection. The core reconnects by itself after a dropout.
+
+#if SWOLE_OTA
+constexpr const char* OTA_HOSTNAME = "swole-o-gatchi";  // -> swole-o-gatchi.local
+bool otaStarted = false;
+
+void printWifi() {
+  if (WiFi.status() == WL_CONNECTED)
+    Serial.printf("# WIFI connected, ip=%s (OTA upload: pio run -e ota -t upload)\n",
+                  WiFi.localIP().toString().c_str());
+  else
+    Serial.printf("# WIFI not connected yet (ssid \"%s\")\n", WIFI_SSID);
+}
+
+void beginWifi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(OTA_HOSTNAME);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([] {
+    digitalWrite(PIN_LED, HIGH);
+    Serial.println("# OTA upload starting - set stopped, device restarts when done");
+  });
+  ArduinoOTA.onEnd([] { Serial.println("# OTA upload done, restarting"); });
+  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("# OTA upload failed (error %u)\n", e); });
+}
+
+void handleWifi() {
+  if (!otaStarted) {
+    if (WiFi.status() != WL_CONNECTED) return;
+    ArduinoOTA.begin();
+    otaStarted = true;
+    printWifi();
+  }
+  ArduinoOTA.handle();
+}
+#else
+void printWifi() { Serial.println("# WIFI off (no include/secrets.h; USB uploads only)"); }
+void beginWifi() {}
+void handleWifi() {}
+#endif
+
 void printInfo() {
   Serial.printf("# chip WHO_AM_I=0x%02X (%s)\n", whoAmI, chipName(whoAmI));
+  printWifi();
   Serial.println("# config: 200 Hz, accel +/-4 g, gyro +/-500 dps, DLPF 44 Hz");
   Serial.println("# format: D,t_us,ax,ay,az,gx,gy,gz  (m/s^2, rad/s)");
   if (!isnan(lastTempC)) Serial.printf("# temp_c=%.1f\n", lastTempC);
-  app.command('i', millis());               // calibration + command list
+  Serial.printf("# heap free=%u largest_block=%u\n", (unsigned)ESP.getFreeHeap(),
+                (unsigned)ESP.getMaxAllocHeap());
+  app->command('i', millis());               // calibration + command list
 }
 
 void handleSerial() {
   while (Serial.available()) {
     const char c = (char)Serial.read();
     if (c == 'i') printInfo();
-    else app.command(c, millis());
+    else app->command(c, millis());
   }
 }
 
@@ -200,9 +266,9 @@ Button mainBtn{PIN_BTN}, calBtn{PIN_CAL};
 
 void pollButtons() {
   const uint32_t now = millis();
-  if (mainBtn.poll(now) && mainBtn.down()) app.mainButton(now);
-  if (calBtn.poll(now)) app.calButton(calBtn.down(), now);
-  app.tick(now);
+  if (mainBtn.poll(now) && mainBtn.down()) app->mainButton(now);
+  if (calBtn.poll(now)) app->calButton(calBtn.down(), now);
+  app->tick(now);
 }
 
 void sampleTick() {
@@ -211,7 +277,7 @@ void sampleTick() {
     Serial.println("# WARN i2c read failed");
     return;
   }
-  app.sample(micros(), a, g);
+  app->sample(micros(), a, g);
 }
 
 }  // namespace
@@ -226,20 +292,30 @@ void setup() {
   Wire.setClock(400000);
 
   Serial.println("# Swole-o-gatchi rep logger");
+  // Before Wi-Fi starts, while the heap still has its largest free block.
+  app = new (std::nothrow) swoleapp::App();
+  while (!app) {
+    Serial.printf("# ERROR: not enough RAM for the rep tracker (heap free=%u largest_block=%u)\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+    for (int i = 0; i < 20; i++) { digitalWrite(PIN_LED, !digitalRead(PIN_LED)); delay(50); }
+  }
+  beginWifi();                // before the IMU loop, so OTA works even with no sensor wired
   while (!initImu()) {
+    handleWifi();
     Serial.println("# ERROR: no IMU found at 0x68. Check VCC->3V3, GND, SDA->D21, SCL->D22 and solder joints. Retrying...");
     for (int i = 0; i < 6; i++) { digitalWrite(PIN_LED, !digitalRead(PIN_LED)); delay(250); }
   }
-  app.begin(sink, loadCal());
+  app->begin(sink, loadCal());
   printInfo();
   Serial.println("# READY (press the button to start a set; hold the calibration button 5 s to calibrate)");
 }
 
 void loop() {
+  handleWifi();
   handleSerial();
   pollButtons();
-  digitalWrite(PIN_LED, app.ledOn(millis()));
-  const bool sampling = app.sampling();
+  digitalWrite(PIN_LED, app->ledOn(millis()));
+  const bool sampling = app->sampling();
   if (!sampling) { wasSampling = false; return; }
   if (!wasSampling) { wasSampling = true; nextSampleUs = micros(); }   // start on time, no burst
   if ((int32_t)(micros() - nextSampleUs) < 0) return;
